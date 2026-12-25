@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.1.0
-// @description  每五级换图、满级回城转生，并维持游戏自带的自动战斗。
+// @version      0.2.0
+// @description  越级练级、满级回城转生、维持自动战斗和续喝特殊药水。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -25,16 +25,37 @@
     const shown = node => Boolean(node && !node.hidden && node.getClientRects().length);
     const capital = { key: 'town', name: '普隆王都' };
     const portalRange = 30;
+    const monsterLevelLead = 10;
+    const maxPotionMinutes = 120;
     const saved = loadSettings();
-    const settings = { leveling: saved.leveling !== false, auto: saved.auto !== false };
+    const savedPosition = saved.position;
+    const settings = {
+        leveling: saved.leveling !== false,
+        auto: saved.auto !== false,
+        collapsed: saved.collapsed === true,
+        position: Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ? savedPosition : null,
+        potions: [0, 1].map(index => {
+            const slot = saved.potions?.[index];
+            return {
+                kind: typeof slot?.kind === 'string' ? slot.kind : '',
+                minutes: potionMinutes(slot?.minutes),
+            };
+        }),
+    };
+    if (settings.potions[0].kind === settings.potions[1].kind) settings.potions[1].kind = '';
     let enabled = false;
     let characterSlot = null;
     let travel = null;
     let rebirthWalk = null;
     let nextRebirthAction = 0;
     let nextAutoAction = 0;
+    const nextPotionAttempt = new Map();
     let rebirthConfirmation = null;
     const panel = mountPanel();
+
+    function potionMinutes(value) {
+        return Number.isFinite(value) ? Math.max(0, Math.min(maxPotionMinutes, Math.floor(value))) : 1;
+    }
 
     function loadSettings() {
         try {
@@ -58,24 +79,126 @@
         const root = host.attachShadow({ mode: 'open' });
         root.innerHTML = [
             '<style>',
-            ':host{position:fixed;left:12px;top:34%;z-index:2147483647;color:#edf4fa;font:13px/1.4 system-ui,sans-serif}',
-            'section{width:210px;max-width:calc(100vw - 24px);border:1px solid #486079;border-radius:10px;background:#182534;box-shadow:0 4px 18px #0006}',
-            'header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px}',
-            'main{border-top:1px solid #334759;display:grid;padding:8px 10px;gap:6px}',
+            ':host{position:fixed;z-index:2147483647;color:#edf4fa;font:13px/1.4 system-ui,sans-serif;color-scheme:dark}',
+            'section{box-sizing:border-box;width:268px;max-width:100vw;border:1px solid #486079;border-radius:10px;background:#182534;box-shadow:0 4px 18px #0006}',
+            'section:has(main[hidden]){width:max-content}',
+            'header{display:flex;align-items:center;gap:6px;padding:8px 10px;cursor:grab;touch-action:none;user-select:none}',
+            'header[data-dragging]{cursor:grabbing}',
+            'header strong{flex:1}',
+            'main{box-sizing:border-box;max-height:calc(100dvh - 48px);overflow:auto;overscroll-behavior:contain;border-top:1px solid #334759;display:grid;padding:8px 10px;gap:6px}',
+            'main[hidden]{display:none}',
             'button{padding:3px 10px;border:1px solid #9dd7d2;border-radius:5px;background:#9dd7d2;color:#122b32;font:inherit;cursor:pointer}',
             'button[aria-pressed=true]{background:#263e4a;color:#c7fef3}',
+            '#fold{padding-inline:6px;border-color:#486079;background:#263e4a;color:#edf4fa}',
             'label{display:flex;align-items:center;gap:5px;cursor:pointer}',
             'input{margin:0;accent-color:#9dd7d2}',
+            'fieldset{min-width:0;margin:3px 0 0;padding:6px;border:1px solid #486079;border-radius:6px;display:grid;gap:5px}',
+            'legend{padding:0 4px}',
+            '.potion{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px}',
+            'select,input[type=number]{box-sizing:border-box;min-width:0;border:1px solid #486079;border-radius:4px;background:#223448;color:inherit;font:inherit;padding:2px 3px}',
+            'input[type=number]{width:4em}',
+            'small{color:#c5d3e2;font-size:11px}',
             'output{color:#c5d3e2;overflow-wrap:anywhere}',
             '</style>',
-            '<section aria-label="转生练级助手"><header><strong>转生练级助手</strong>',
-            '<button type="button" aria-pressed="false">启动</button></header>',
-            '<main><label><input type="checkbox" data-setting="leveling">每 5 级换图、满级转生</label>',
+            '<section aria-label="转生练级助手"><header title="拖动移动悬浮框"><strong>转生练级助手</strong>',
+            '<button id="fold" type="button" aria-controls="controls"></button>',
+            '<button id="toggle" type="button" aria-pressed="false">启动</button></header>',
+            '<main id="controls"><label><input type="checkbox" data-setting="leveling">自动选图、满级转生</label>',
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
+            '<fieldset><legend>自动喝特殊药水</legend>',
+            ...settings.potions.map((slot, index) => {
+                const number = index + 1;
+                return `<div class="potion"><label for="potion-${number}">栏位 ${number}</label>`
+                    + `<select id="potion-${number}"><option value="">关闭</option></select>`
+                    + `<label><input type="number" aria-label="栏位 ${number} 的续喝分钟数" min="0" max="${maxPotionMinutes}" step="1" value="${slot.minutes}">分</label></div>`;
+            }),
+            '<small>剩余时间不超过设定值时续喝，0 表示到期后喝。</small></fieldset>',
             '<output aria-live="polite">已停止</output></main></section>',
         ].join('');
-        const toggle = root.querySelector('button');
+        const header = root.querySelector('header');
+        const fold = root.querySelector('#fold');
+        const main = root.querySelector('#controls');
+        const toggle = root.querySelector('#toggle');
         const status = root.querySelector('output');
+        const potionRows = [...root.querySelectorAll('.potion')];
+        const potionSelects = potionRows.map(row => row.querySelector('select'));
+        let potionOptions = null;
+        let drag = null;
+
+        function placePanel(x, y) {
+            const xLimit = Math.max(0, window.innerWidth - host.offsetWidth);
+            const yLimit = Math.max(0, window.innerHeight - host.offsetHeight);
+            const position = {
+                x: Math.min(Math.max(0, Math.round(x)), xLimit),
+                y: Math.min(Math.max(0, Math.round(y)), yLimit),
+            };
+            host.style.left = `${position.x}px`;
+            host.style.top = `${position.y}px`;
+            return position;
+        }
+
+        function restorePosition() {
+            const position = settings.position ?? { x: 12, y: window.innerHeight * 0.34 };
+            placePanel(position.x, position.y);
+        }
+
+        function renderFold() {
+            main.hidden = settings.collapsed;
+            fold.setAttribute('aria-expanded', String(!settings.collapsed));
+            fold.textContent = settings.collapsed ? '展开' : '折叠';
+            restorePosition();
+        }
+
+        function syncPotionOptions() {
+            if (typeof SPOT !== 'object' || !SPOT || potionOptions === SPOT) return;
+            potionOptions = SPOT;
+            potionSelects.forEach((select, index) => {
+                select.replaceChildren(new Option('关闭', ''));
+                for (const [kind, potion] of Object.entries(SPOT)) {
+                    select.add(new Option(potion.n, kind));
+                }
+                const kind = settings.potions[index].kind;
+                select.value = Object.hasOwn(SPOT, kind) ? kind : '';
+            });
+            updatePotionControls();
+        }
+
+        function updatePotionControls() {
+            potionSelects.forEach((select, index) => {
+                const otherKind = settings.potions[1 - index].kind;
+                for (const option of select.options) {
+                    option.disabled = Boolean(option.value) && option.value === otherKind;
+                }
+                potionRows[index].querySelector('input').disabled = !select.value;
+            });
+        }
+
+        fold.addEventListener('click', () => {
+            settings.collapsed = !settings.collapsed;
+            renderFold();
+            saveSettings();
+        });
+        header.addEventListener('pointerdown', event => {
+            if (!event.isPrimary || event.button !== 0 || drag || event.target.closest('button')) return;
+            const { left, top } = host.getBoundingClientRect();
+            drag = { id: event.pointerId, xOffset: event.clientX - left, yOffset: event.clientY - top };
+            header.setPointerCapture(drag.id);
+            header.dataset.dragging = '';
+        });
+        header.addEventListener('pointermove', event => {
+            if (!drag || event.pointerId !== drag.id) return;
+            settings.position = placePanel(event.clientX - drag.xOffset, event.clientY - drag.yOffset);
+        });
+        function finishDrag(event) {
+            if (!drag || event.pointerId !== drag.id) return;
+            drag = null;
+            delete header.dataset.dragging;
+            saveSettings();
+        }
+        header.addEventListener('pointerup', finishDrag);
+        header.addEventListener('pointercancel', finishDrag);
+        header.addEventListener('lostpointercapture', finishDrag);
+        window.addEventListener('resize', restorePosition);
 
         toggle.addEventListener('click', () => setEnabled(!enabled));
         for (const box of root.querySelectorAll('[data-setting]')) {
@@ -88,11 +211,30 @@
                 safelyTick();
             });
         }
-        for (const event of ['pointerdown', 'pointerup', 'click', 'keydown', 'keyup']) {
+        potionRows.forEach((row, index) => {
+            const slot = settings.potions[index];
+            const select = potionSelects[index];
+            const minutes = row.querySelector('input');
+            select.addEventListener('change', () => {
+                slot.kind = select.value;
+                updatePotionControls();
+                saveSettings();
+                safelyTick();
+            });
+            minutes.addEventListener('change', () => {
+                slot.minutes = potionMinutes(minutes.valueAsNumber);
+                minutes.value = slot.minutes;
+                saveSettings();
+                safelyTick();
+            });
+        });
+        for (const event of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click', 'wheel', 'keydown', 'keyup']) {
             root.addEventListener(event, e => e.stopPropagation());
         }
         document.body.append(host);
-        return { toggle, status };
+        renderFold();
+        updatePotionControls();
+        return { toggle, status, syncPotionOptions };
     }
 
     function report(message) {
@@ -144,12 +286,39 @@
         return G.auto ? '自动战斗中' : '等待自动战斗按钮';
     }
 
-    function destinationForLevel(level) {
+    function keepPotions(character, now) {
+        if (typeof useSp !== 'function' || typeof SPOT !== 'object' || !SPOT
+            || typeof SPMAX !== 'number' || typeof SPCAP !== 'number'
+            || !character.sp || !Array.isArray(character.bf)) return false;
+
+        const durationBonus = typeof colV === 'function' ? colV('spt') : 0;
+        for (const { kind, minutes } of settings.potions) {
+            if (!Object.hasOwn(SPOT, kind) || !(character.sp[kind] > 0) || now < (nextPotionAttempt.get(kind) ?? 0)) continue;
+            const active = character.bf.find(buff => buff.k === kind);
+            if (active) {
+                const secondsPerBottle = Math.round(SPOT[kind].m * 60 * (1 + durationBonus));
+                const renewAt = Math.min(minutes * 60, SPCAP - secondsPerBottle);
+                if (!Number.isFinite(active.t) || !Number.isFinite(renewAt) || active.t > renewAt) continue;
+            } else if (character.bf.length >= SPMAX) {
+                continue;
+            }
+            nextPotionAttempt.set(kind, now + 5000);
+            if (useSp(kind)) break;
+        }
+        return true;
+    }
+
+    function destinationForLevel(character) {
+        const targetLevel = character.lv + monsterLevelLead;
         let destination = null;
         for (const [key, map] of Object.entries(FLD)) {
-            if (!WN[key] || !Number.isInteger(map.req) || map.req < 0 || map.req > level) continue;
-            if (!destination || map.req > destination.min) {
-                destination = { key, name: map.n, min: map.req };
+            if (!WN[key] || !map.mon?.length || !Number.isInteger(map.req) || map.req < 0) continue;
+            const open = typeof fOpen === 'function' ? fOpen(map, character) : character.rb > 0 || character.lv >= map.req;
+            if (!open) continue;
+            const highest = Math.max(...map.mon.map(monster => monster[1]));
+            if (!Number.isInteger(highest) || highest > targetLevel) continue;
+            if (!destination || highest > destination.highest) {
+                destination = { key, name: map.n, highest };
             }
         }
         return destination;
@@ -284,7 +453,8 @@
 
     function tick() {
         if (!enabled) return;
-        if (!settings.leveling && !settings.auto) return report('请选择要启用的功能');
+        const autoPotions = settings.potions.some(slot => slot.kind);
+        if (!settings.leveling && !settings.auto && !autoPotions) return report('请选择要启用的功能');
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
             || typeof WN !== 'object' || typeof LVMAX !== 'number' || typeof RBMAX !== 'number'
             || typeof store !== 'object' || typeof Tn !== 'object' || typeof openWorld !== 'function') {
@@ -320,7 +490,7 @@
         }
 
         if (settings.leveling && !full) {
-            const destination = destinationForLevel(character.lv);
+            const destination = destinationForLevel(character);
             if (!destination) return report(prefix + '等待对应等级地图');
             if (inTown || G.field !== destination.key) return report(prefix + travelTo(destination, now));
         }
@@ -328,12 +498,17 @@
         if (travel) cancelNavigation();
         if (inTown) return report(prefix + (atCap && full ? '已达转生上限' : '等待进入野外'));
         if (paused || element('#win.on') || element('#world.on')) return report(prefix + '等待游戏窗口关闭');
-        const action = keepAuto(now);
+        let action = keepAuto(now);
+        if (autoPotions) {
+            const potionStatus = keepPotions(character, now) ? '自动喝药中' : '等待特殊药水数据';
+            action = settings.auto ? action + ' · ' + potionStatus : potionStatus;
+        }
         report(prefix + (atCap && full && settings.leveling ? '已达转生上限 · ' : '') + action);
     }
 
     function safelyTick() {
         try {
+            panel.syncPotionOptions();
             tick();
         } catch (error) {
             setEnabled(false, '游戏界面读取异常，已停止');
@@ -341,5 +516,6 @@
         }
     }
 
+    safelyTick();
     window.setInterval(safelyTick, 650);
 })();
