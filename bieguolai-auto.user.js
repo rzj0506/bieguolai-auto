@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.3.1
-// @description  越级练级、满级转生、维持自动战斗、续喝特殊药水、倒下回城和首领避战。
+// @version      0.4.0
+// @description  越级练级、满级转生、续喝药水、倒下回城、首领避战和指定地图狩猎。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -37,6 +37,8 @@
         auto: saved.auto !== false,
         returnOnDeath: saved.returnOnDeath !== false,
         avoidBoss: saved.avoidBoss === true,
+        huntMap: typeof saved.huntMap === 'string' ? saved.huntMap : '',
+        huntTargets: Object.assign(Object.create(null), saved.huntTargets),
         collapsed: saved.collapsed === true,
         position: Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ? savedPosition : null,
         potions: [0, 1].map(index => {
@@ -53,7 +55,8 @@
     let travel = null;
     let deathReturn = null;
     let bossEscape = null;
-    let bossModeInstalled = false;
+    let hunt = null;
+    let combatHooksInstalled = false;
     let rebirthWalk = null;
     let nextRebirthAction = 0;
     let nextAutoAction = 0;
@@ -102,6 +105,9 @@
             'input{margin:0;accent-color:#9dd7d2}',
             'fieldset{min-width:0;margin:3px 0 0;padding:6px;border:1px solid #486079;border-radius:6px;display:grid;gap:5px}',
             'legend{padding:0 4px}',
+            '.hunt-select{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px}',
+            '#hunt-targets{display:grid;gap:5px}',
+            '#hunt-targets[hidden]{display:none}',
             '.potion{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px}',
             'select,input[type=number]{box-sizing:border-box;min-width:0;border:1px solid #486079;border-radius:4px;background:#223448;color:inherit;font:inherit;padding:2px 3px}',
             'input[type=number]{width:4em}',
@@ -115,6 +121,13 @@
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
             '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
+            '<fieldset><legend>指定狩猎</legend>',
+            '<label class="hunt-select">野外地图<select id="hunt-map"><option value="">按等级自动选图</option></select></label>',
+            '<div id="hunt-targets" hidden>',
+            '<label class="hunt-select">普通怪<select id="hunt-mob"></select></label>',
+            '<label><input type="checkbox" id="hunt-mini"><span id="hunt-mini-name"></span></label>',
+            '<label><input type="checkbox" id="hunt-boss"><span id="hunt-boss-name"></span></label>',
+            '</div></fieldset>',
             '<fieldset><legend>自动喝特殊药水</legend>',
             ...settings.potions.map((slot, index) => {
                 const number = index + 1;
@@ -132,6 +145,15 @@
         const status = root.querySelector('output');
         const potionRows = [...root.querySelectorAll('.potion')];
         const potionSelects = potionRows.map(row => row.querySelector('select'));
+        const mapSelect = root.querySelector('#hunt-map');
+        const targetsPanel = root.querySelector('#hunt-targets');
+        const mobSelect = root.querySelector('#hunt-mob');
+        const bossControls = ['mini', 'boss'].map(kind => ({
+            kind,
+            checkbox: root.querySelector(`#hunt-${kind}`),
+            name: root.querySelector(`#hunt-${kind}-name`),
+        }));
+        let fieldOptions = null;
         let potionOptions = null;
         let drag = null;
 
@@ -182,6 +204,56 @@
                 potionRows[index].querySelector('input').disabled = !select.value;
             });
         }
+
+        function renderHuntTargets() {
+            const map = FLD[mapSelect.value];
+            targetsPanel.hidden = !map;
+            if (!map) return;
+            const savedTargets = settings.huntTargets[mapSelect.value];
+            const nameWithLevel = ([id, level]) => `${MON[id]?.n ?? '怪物 ' + id} · ${level} 级`;
+            mobSelect.replaceChildren(new Option('关闭', ''));
+            for (const monster of map.mon) mobSelect.add(new Option(nameWithLevel(monster), String(monster[0])));
+            mobSelect.value = String(configuredTargets(mapSelect.value).mob ?? '');
+            for (const { kind, checkbox, name } of bossControls) {
+                const title = kind === 'mini' ? '小首领' : '首领';
+                name.textContent = map[kind] ? `${title} · ${nameWithLevel(map[kind])}` : `${title} · 无`;
+                checkbox.disabled = !map[kind];
+                checkbox.checked = Boolean(map[kind] && savedTargets?.[kind] === true);
+            }
+        }
+
+        function syncHuntOptions() {
+            if (typeof FLD !== 'object' || !FLD || typeof MON !== 'object' || !MON || fieldOptions === FLD) return;
+            fieldOptions = FLD;
+            mapSelect.replaceChildren(new Option('按等级自动选图', ''));
+            for (const [key, map] of Object.entries(FLD)) {
+                if (Array.isArray(map.mon)) mapSelect.add(new Option(`${map.n} · ${map.lv} 级`, key));
+            }
+            mapSelect.value = Object.hasOwn(FLD, settings.huntMap) ? settings.huntMap : '';
+            renderHuntTargets();
+        }
+
+        function saveHuntTargets() {
+            if (!mapSelect.value) return;
+            const targets = { mob: mobSelect.value ? Number(mobSelect.value) : null };
+            for (const { kind, checkbox } of bossControls) targets[kind] = checkbox.checked;
+            settings.huntTargets[mapSelect.value] = targets;
+            stopHunting();
+            saveSettings();
+            safelyTick();
+        }
+
+        mapSelect.addEventListener('change', () => {
+            settings.huntMap = mapSelect.value;
+            stopHunting();
+            if (!deathReturn) cancelNavigation();
+            renderHuntTargets();
+            restorePosition();
+            saveSettings();
+            safelyTick();
+        });
+        mobSelect.addEventListener('change', saveHuntTargets);
+        for (const { checkbox } of bossControls) checkbox.addEventListener('change', saveHuntTargets);
 
         fold.addEventListener('click', () => {
             settings.collapsed = !settings.collapsed;
@@ -249,7 +321,7 @@
         document.body.append(host);
         renderFold();
         updatePotionControls();
-        return { toggle, status, syncPotionOptions };
+        return { toggle, status, syncPotionOptions, syncHuntOptions };
     }
 
     function report(message) {
@@ -266,6 +338,7 @@
             cancelNavigation();
             deathReturn = null;
             stopBossEscape();
+            stopHunting();
             report(message);
         }
     }
@@ -293,8 +366,8 @@
         return true;
     }
 
-    function keepAuto(now) {
-        if (!settings.auto) return '可开始练级';
+    function keepAuto(now, hunting = false) {
+        if (!settings.auto && !hunting) return '可开始练级';
         if (G.auto) return '自动战斗中';
         if (now >= nextAutoAction) {
             nextAutoAction = now + 1600;
@@ -308,6 +381,7 @@
     }
 
     function handleFieldDeath(character) {
+        stopHunting();
         if (!settings.returnOnDeath) return report('角色已倒下，等待手动回城');
         cancelNavigation();
         stopBossEscape();
@@ -324,8 +398,93 @@
         button.click();
     }
 
+    function isMiniBoss(monster) {
+        return Boolean(monster?.mini || monster?.kind === 5);
+    }
+
     function isBoss(monster) {
-        return Boolean(monster?.d?.boss || monster?.mini);
+        return Boolean(monster?.d?.boss || monster?.kind === 1 || isMiniBoss(monster));
+    }
+
+    function configuredTargets(key) {
+        const map = FLD[key];
+        const targets = settings.huntTargets[key];
+        return {
+            mob: map?.mon?.some(monster => monster[0] === targets?.mob) ? targets.mob : null,
+            mini: targets?.mini === true ? map?.mini?.[0] ?? null : null,
+            boss: targets?.boss === true ? map?.boss?.[0] ?? null : null,
+        };
+    }
+
+    function huntPriority(targets, monster) {
+        if (!targets || !monster || monster.tmp) return 0;
+        if (isMiniBoss(monster)) return monster.id === targets.mini ? 2 : 0;
+        if (isBoss(monster)) return monster.id === targets.boss ? 3 : 0;
+        return monster.id === targets.mob ? 1 : 0;
+    }
+
+    function availableTarget(monster) {
+        return Boolean(monster && !monster.dead && !monster.ret && !(monster.hp <= 0)
+            && Number.isFinite(monster.x) && Number.isFinite(monster.y));
+    }
+
+    function stopHunting() {
+        if (!hunt) return;
+        const { actor, target, route } = hunt;
+        if (route && actor.dest === route) actor.dest = null;
+        if (target && actor.tgt === target) clearCombat(actor);
+        if (target && actor.bossPick === target) actor.bossPick = null;
+        hunt = null;
+    }
+
+    function issueHuntOrder(actor) {
+        const target = availableTarget(hunt.target) ? hunt.target : null;
+        actor.bossPick = isBoss(target) ? target : null;
+        if (target && Math.hypot(actor.x - target.x, actor.y - target.y) < 760) {
+            if (actor.dest === hunt.route || isBoss(target)) actor.dest = null;
+            if (actor.dest) return;
+            if (actor.tgt !== target) actor.qs = null;
+            actor.tgt = target;
+            actor.go = 1;
+            return;
+        }
+
+        clearCombat(actor);
+        const point = target ?? actor;
+        if (!hunt.route || Math.hypot(point.x - hunt.route.x, point.y - hunt.route.y) > 40) {
+            hunt.route = { x: point.x, y: point.y, s: !target };
+        }
+        actor.dest = hunt.route;
+    }
+
+    function huntInField(actor, targets, now) {
+        if (hunt?.actor !== actor) {
+            stopHunting();
+            hunt = { actor, target: null, route: null };
+            actor.dest = null;
+        }
+        let target = availableTarget(hunt.target) ? hunt.target : null;
+        let priority = huntPriority(targets, target);
+        let distance = priority ? -1 : Infinity;
+        for (const monster of actor.mobs ?? []) {
+            const rank = huntPriority(targets, monster);
+            if (!rank || rank < priority || !availableTarget(monster)) continue;
+            const gap = Math.hypot(actor.x - monster.x, actor.y - monster.y);
+            if (rank === priority && gap >= distance) continue;
+            target = monster;
+            priority = rank;
+            distance = gap;
+        }
+        if (!priority) target = null;
+        if (hunt.target !== target) {
+            hunt.target = target;
+            hunt.route = null;
+            actor.dest = null;
+        }
+        installCombatHooks();
+        issueHuntOrder(actor);
+        keepAuto(now, true);
+        return target ? '正在狩猎 · ' + (target.d?.n || MON[target.id]?.n || '目标怪物') : '等待狩猎目标刷新';
     }
 
     function clearCombat(actor) {
@@ -336,18 +495,28 @@
         actor.anc = null;
     }
 
-    function installBossMode() {
-        if (bossModeInstalled || typeof autoUp !== 'function' || typeof wfUp !== 'function') return;
+    function installCombatHooks() {
+        if (combatHooksInstalled || typeof autoUp !== 'function' || typeof wfUp !== 'function') return;
 
-        function withBossMode(updateCombat) {
+        function withTargetRules(updateCombat, walking) {
             return function (...args) {
-                if (!enabled || !settings.avoidBoss || state !== 'play' || !ordinaryField(G) || G.dead) {
+                const hunting = hunt?.actor === G;
+                if (!enabled || (!settings.avoidBoss && !hunting) || state !== 'play' || !ordinaryField(G) || G.dead) {
                     return updateCombat.apply(this, args);
                 }
                 if (bossEscape?.actor === G) return;
-                if (isBoss(G.bossPick)) G.bossPick = null;
-                if (isBoss(G.tgt)) clearCombat(G);
-                if (isBoss(G.wfT)) G.wfT = null;
+                if (hunting) {
+                    if (walking) {
+                        G.wfT = null;
+                        return;
+                    }
+                    issueHuntOrder(G);
+                } else {
+                    if (isBoss(G.bossPick)) G.bossPick = null;
+                    if (isBoss(G.tgt)) clearCombat(G);
+                    if (isBoss(G.wfT)) G.wfT = null;
+                }
+                if (!settings.avoidBoss) return updateCombat.apply(this, args);
                 const options = rp().au;
                 if (!options) return updateCombat.apply(this, args);
 
@@ -362,9 +531,9 @@
             };
         }
 
-        autoUp = withBossMode(autoUp);
-        wfUp = withBossMode(wfUp);
-        bossModeInstalled = true;
+        autoUp = withTargetRules(autoUp, false);
+        wfUp = withTargetRules(wfUp, true);
+        combatHooksInstalled = true;
     }
 
     function stopBossEscape() {
@@ -398,9 +567,9 @@
         return entryRoute ? { x: entryRoute[0], y: entryRoute[1], u: 1, s: 1 } : null;
     }
 
-    function retreatFromBoss(actor, now) {
-        installBossMode();
-        const bosses = (actor.mobs ?? []).filter(monster => isBoss(monster) && !monster.dead);
+    function retreatFromBoss(actor, now, targets) {
+        installCombatHooks();
+        const bosses = (actor.mobs ?? []).filter(monster => isBoss(monster) && !monster.dead && !huntPriority(targets, monster));
         let threat = null;
         let distance = Infinity;
         for (const boss of bosses) {
@@ -453,13 +622,16 @@
         return true;
     }
 
+    function fieldIsOpen(map, character) {
+        return typeof fOpen === 'function' ? fOpen(map, character) : character.rb > 0 || character.lv >= map.req;
+    }
+
     function destinationForLevel(character) {
         const targetLevel = character.lv + monsterLevelLead;
         let destination = null;
         for (const [key, map] of Object.entries(FLD)) {
             if (!WN[key] || !map.mon?.length || !Number.isInteger(map.req) || map.req < 0) continue;
-            const open = typeof fOpen === 'function' ? fOpen(map, character) : character.rb > 0 || character.lv >= map.req;
-            if (!open) continue;
+            if (!fieldIsOpen(map, character)) continue;
             const highest = Math.max(...map.mon.map(monster => monster[1]));
             if (!Number.isInteger(highest) || highest > targetLevel) continue;
             if (!destination || highest > destination.highest) {
@@ -595,7 +767,7 @@
     function tick() {
         if (!enabled) return;
         const autoPotions = settings.potions.some(slot => slot.kind);
-        if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath && !settings.avoidBoss) {
+        if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath && !settings.avoidBoss && !settings.huntMap) {
             return report('请选择要启用的功能');
         }
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
@@ -619,20 +791,41 @@
         const inTown = state === 'town';
         const inField = !inTown && ordinaryField(G);
         if (inField && (state === 'over' || G.dead)) return handleFieldDeath(character);
-        if (!inTown && !inField) return report('等待进入普通野外地图');
+        if (!inTown && !inField) {
+            stopHunting();
+            return report('等待进入普通野外地图');
+        }
         if (inTown && deathReturn) {
             cancelNavigation();
             deathReturn = null;
         }
-        if (otherDialog()) return report('等待游戏窗口关闭');
+        if (otherDialog()) {
+            stopHunting();
+            return report('等待游戏窗口关闭');
+        }
 
         const now = performance.now();
-        const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · ';
+        const atCap = character.rb >= RBMAX;
+        const full = character.lv >= LVMAX;
+        const rebirthDue = settings.leveling && full && !atCap;
+        const mapKey = settings.huntMap;
+        const selectedMap = Object.hasOwn(FLD, mapKey) ? FLD[mapKey] : null;
+        const fixedMap = selectedMap && WN[mapKey] && fieldIsOpen(selectedMap, character)
+            ? { key: mapKey, name: selectedMap.n } : null;
+        const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
+            + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
         const fieldVisible = inField && !paused && !element('#win.on') && !element('#world.on');
+        const targets = fieldVisible && !deathReturn && !rebirthDue && fixedMap?.key === G.field
+            ? configuredTargets(mapKey) : null;
+        const hunting = Boolean(targets?.mob != null || targets?.mini != null || targets?.boss != null);
+        if (!hunting) stopHunting();
         if (!inField || bossEscape?.actor !== G) stopBossEscape();
         if (settings.avoidBoss && fieldVisible) {
-            const escape = retreatFromBoss(G, now);
-            if (escape) return report(prefix + escape);
+            const escape = retreatFromBoss(G, now, targets);
+            if (escape) {
+                stopHunting();
+                return report(prefix + escape);
+            }
         }
 
         if (deathReturn) {
@@ -646,16 +839,13 @@
             return report(prefix + travelTo(capital, now));
         }
 
-        const atCap = character.rb >= RBMAX;
-        const full = character.lv >= LVMAX;
-
-        if (settings.leveling && full && !atCap) {
+        if (rebirthDue) {
             if (inTown) travel = null;
             return report(prefix + (inTown ? rebirthInTown(character, now) : travelTo(capital, now)));
         }
 
-        if (settings.leveling && !full) {
-            const destination = destinationForLevel(character);
+        if (fixedMap || (settings.leveling && !full)) {
+            const destination = fixedMap ?? destinationForLevel(character);
             if (!destination) return report(prefix + '等待对应等级地图');
             if (inTown || G.field !== destination.key) return report(prefix + travelTo(destination, now));
         }
@@ -663,10 +853,10 @@
         if (travel) cancelNavigation();
         if (inTown) return report(prefix + (atCap && full ? '已达转生上限' : '等待进入野外'));
         if (paused || element('#win.on') || element('#world.on')) return report(prefix + '等待游戏窗口关闭');
-        let action = keepAuto(now);
+        let action = hunting ? huntInField(G, targets, now) : keepAuto(now);
         if (autoPotions) {
             const potionStatus = keepPotions(character, now) ? '自动喝药中' : '等待特殊药水数据';
-            action = settings.auto ? action + ' · ' + potionStatus : potionStatus;
+            action = settings.auto || hunting ? action + ' · ' + potionStatus : potionStatus;
         }
         report(prefix + (atCap && full && settings.leveling ? '已达转生上限 · ' : '') + action);
     }
@@ -674,6 +864,7 @@
     function safelyTick() {
         try {
             panel.syncPotionOptions();
+            panel.syncHuntOptions();
             tick();
         } catch (error) {
             setEnabled(false, '游戏界面读取异常，已停止');
@@ -682,5 +873,5 @@
     }
 
     safelyTick();
-    window.setInterval(safelyTick, 650);
+    window.setInterval(safelyTick, 300);
 })();
