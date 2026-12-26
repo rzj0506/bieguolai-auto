@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.3.0
+// @version      0.3.1
 // @description  越级练级、满级转生、维持自动战斗、续喝特殊药水、倒下回城和首领避战。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
@@ -113,7 +113,7 @@
             '<button id="toggle" type="button" aria-pressed="false">启动</button></header>',
             '<main id="controls"><label><input type="checkbox" data-setting="leveling">自动选图、满级转生</label>',
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
-            '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下回城并暂停</label>',
+            '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
             '<fieldset><legend>自动喝特殊药水</legend>',
             ...settings.potions.map((slot, index) => {
@@ -318,12 +318,10 @@
         const button = useWing ? wing : element('#modal.on .rsd #ag');
         if (!shown(button) || button.disabled) return report('角色已倒下，等待复活选项');
         if (deathReturn?.button === button) return;
-        if (deathReturn && !useWing) return setEnabled(false, '回城途中再次倒下，助手已停止');
 
         deathReturn = { button };
         report(useWing ? '正在使用蝴蝶翅膀回城' : '正在免费复活，随后前往回城传送点');
         button.click();
-        if (state === 'town') setEnabled(false, '野外倒下后已回主城，助手已停止');
     }
 
     function isBoss(monster) {
@@ -622,7 +620,10 @@
         const inField = !inTown && ordinaryField(G);
         if (inField && (state === 'over' || G.dead)) return handleFieldDeath(character);
         if (!inTown && !inField) return report('等待进入普通野外地图');
-        if (inTown && deathReturn) return setEnabled(false, '野外倒下后已回主城，助手已停止');
+        if (inTown && deathReturn) {
+            cancelNavigation();
+            deathReturn = null;
+        }
         if (otherDialog()) return report('等待游戏窗口关闭');
 
         const now = performance.now();
