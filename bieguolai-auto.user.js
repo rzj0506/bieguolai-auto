@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.2.0
-// @description  越级练级、满级回城转生、维持自动战斗和续喝特殊药水。
+// @version      0.3.0
+// @description  越级练级、满级转生、维持自动战斗、续喝特殊药水、倒下回城和首领避战。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -27,11 +27,16 @@
     const portalRange = 30;
     const monsterLevelLead = 10;
     const maxPotionMinutes = 120;
+    const bossApproachRange = 420;
+    const bossPursuitRange = 660;
+    const bossSafeRange = 760;
     const saved = loadSettings();
     const savedPosition = saved.position;
     const settings = {
         leveling: saved.leveling !== false,
         auto: saved.auto !== false,
+        returnOnDeath: saved.returnOnDeath !== false,
+        avoidBoss: saved.avoidBoss === true,
         collapsed: saved.collapsed === true,
         position: Number.isFinite(savedPosition?.x) && Number.isFinite(savedPosition?.y) ? savedPosition : null,
         potions: [0, 1].map(index => {
@@ -46,6 +51,9 @@
     let enabled = false;
     let characterSlot = null;
     let travel = null;
+    let deathReturn = null;
+    let bossEscape = null;
+    let bossModeInstalled = false;
     let rebirthWalk = null;
     let nextRebirthAction = 0;
     let nextAutoAction = 0;
@@ -105,6 +113,8 @@
             '<button id="toggle" type="button" aria-pressed="false">启动</button></header>',
             '<main id="controls"><label><input type="checkbox" data-setting="leveling">自动选图、满级转生</label>',
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
+            '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下回城并暂停</label>',
+            '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
             '<fieldset><legend>自动喝特殊药水</legend>',
             ...settings.potions.map((slot, index) => {
                 const number = index + 1;
@@ -207,7 +217,12 @@
             box.addEventListener('change', () => {
                 settings[name] = box.checked;
                 saveSettings();
-                if (!settings.leveling) cancelNavigation();
+                if (name === 'leveling' && !box.checked && !deathReturn) cancelNavigation();
+                if (name === 'returnOnDeath' && !box.checked && deathReturn) {
+                    cancelNavigation();
+                    deathReturn = null;
+                }
+                if (name === 'avoidBoss' && !box.checked) stopBossEscape();
                 safelyTick();
             });
         }
@@ -249,6 +264,8 @@
         if (value) safelyTick();
         else {
             cancelNavigation();
+            deathReturn = null;
+            stopBossEscape();
             report(message);
         }
     }
@@ -258,7 +275,7 @@
         travel = null;
         if (typeof G !== 'undefined' && G && stopped?.actor === G) {
             if (G.dest === stopped.route) G.dest = null;
-            if (stopped.pausedAuto && settings.auto && !G.dead && !G.auto && !paused) {
+            if (stopped.pausedAuto && !deathReturn && settings.auto && !G.dead && !G.auto && !paused) {
                 clickAuto(false);
             }
         }
@@ -284,6 +301,136 @@
             clickAuto(false);
         }
         return G.auto ? '自动战斗中' : '等待自动战斗按钮';
+    }
+
+    function ordinaryField(actor) {
+        return Boolean(actor && FLD[actor.field] && !actor.dg && !actor.tw && !actor.pv);
+    }
+
+    function handleFieldDeath(character) {
+        if (!settings.returnOnDeath) return report('角色已倒下，等待手动回城');
+        cancelNavigation();
+        stopBossEscape();
+        const wing = element('#modal.on .rsd #rv');
+        if (!shown(wing)) return report('角色已倒下，等待回城选项');
+
+        const useWing = !wing.disabled && character.pot?.wing > 0;
+        const button = useWing ? wing : element('#modal.on .rsd #ag');
+        if (!shown(button) || button.disabled) return report('角色已倒下，等待复活选项');
+        if (deathReturn?.button === button) return;
+        if (deathReturn && !useWing) return setEnabled(false, '回城途中再次倒下，助手已停止');
+
+        deathReturn = { button };
+        report(useWing ? '正在使用蝴蝶翅膀回城' : '正在免费复活，随后前往回城传送点');
+        button.click();
+        if (state === 'town') setEnabled(false, '野外倒下后已回主城，助手已停止');
+    }
+
+    function isBoss(monster) {
+        return Boolean(monster?.d?.boss || monster?.mini);
+    }
+
+    function clearCombat(actor) {
+        actor.tgt = null;
+        actor.go = 0;
+        actor.qs = null;
+        actor.wfT = null;
+        actor.anc = null;
+    }
+
+    function installBossMode() {
+        if (bossModeInstalled || typeof autoUp !== 'function' || typeof wfUp !== 'function') return;
+
+        function withBossMode(updateCombat) {
+            return function (...args) {
+                if (!enabled || !settings.avoidBoss || state !== 'play' || !ordinaryField(G) || G.dead) {
+                    return updateCombat.apply(this, args);
+                }
+                if (bossEscape?.actor === G) return;
+                if (isBoss(G.bossPick)) G.bossPick = null;
+                if (isBoss(G.tgt)) clearCombat(G);
+                if (isBoss(G.wfT)) G.wfT = null;
+                const options = rp().au;
+                if (!options) return updateCombat.apply(this, args);
+
+                // Use the game's boss-avoidance rules only during the combat update.
+                const previousMode = options.bs;
+                options.bs = 0;
+                try {
+                    return updateCombat.apply(this, args);
+                } finally {
+                    options.bs = previousMode;
+                }
+            };
+        }
+
+        autoUp = withBossMode(autoUp);
+        wfUp = withBossMode(wfUp);
+        bossModeInstalled = true;
+    }
+
+    function stopBossEscape() {
+        if (!bossEscape) return;
+        const { actor, route } = bossEscape;
+        if (actor.dest === route) actor.dest = null;
+        bossEscape = null;
+    }
+
+    function bossEscapeRoute(actor, threat, bosses) {
+        const clearance = (x, y) => Math.min(...bosses.map(boss => Math.hypot(x - boss.x, y - boss.y)));
+        const angle = Math.atan2(actor.y - threat.y, actor.x - threat.x);
+        const width = typeof FX === 'number' ? FX - 24 : Infinity;
+        const height = typeof FY === 'number' ? FY - 24 : Infinity;
+        let bestDistance = clearance(actor.x, actor.y) + 20;
+        let route = null;
+        for (const distance of [360, 180]) {
+            for (const offset of [0, 1, -1, 2, -2, 3, -3, 4]) {
+                const direction = angle + offset * Math.PI / 4;
+                const x = Math.max(-width, Math.min(width, actor.x + Math.cos(direction) * distance));
+                const y = Math.max(-height, Math.min(height, actor.y + Math.sin(direction) * distance));
+                const safeDistance = clearance(x, y);
+                if (safeDistance <= bestDistance) continue;
+                if (actor.fm && typeof fmSee === 'function' && !fmSee(actor.fm, actor.x, actor.y, x, y, 18)) continue;
+                route = { x, y, u: 1, s: 1 };
+                bestDistance = safeDistance;
+            }
+        }
+        if (route || !actor.fm?.ent || typeof fmWay !== 'function') return route;
+        const entryRoute = fmWay(actor.fm, actor.fm.ent, actor.x, actor.y);
+        return entryRoute ? { x: entryRoute[0], y: entryRoute[1], u: 1, s: 1 } : null;
+    }
+
+    function retreatFromBoss(actor, now) {
+        installBossMode();
+        const bosses = (actor.mobs ?? []).filter(monster => isBoss(monster) && !monster.dead);
+        let threat = null;
+        let distance = Infinity;
+        for (const boss of bosses) {
+            const gap = Math.hypot(actor.x - boss.x, actor.y - boss.y);
+            const pursuing = boss.ag > 0 || actor.boss === boss;
+            const range = bossEscape?.boss === boss ? bossSafeRange : pursuing ? bossPursuitRange : bossApproachRange;
+            if (gap < range && gap < distance) {
+                threat = boss;
+                distance = gap;
+            }
+        }
+        if (!threat) {
+            stopBossEscape();
+            return '';
+        }
+
+        if (bossEscape?.boss !== threat || bossEscape.actor !== actor) {
+            stopBossEscape();
+            bossEscape = { actor, boss: threat, route: null, nextRoute: 0 };
+        }
+        clearCombat(actor);
+        actor.bossPick = null;
+        if (now >= bossEscape.nextRoute || actor.dest !== bossEscape.route) {
+            bossEscape.route = bossEscapeRoute(actor, threat, bosses);
+            actor.dest = bossEscape.route;
+            bossEscape.nextRoute = now + 1200;
+        }
+        return (bossEscape.route ? '正在撤离 · ' : '正在寻找避战路线 · ') + (threat.d?.n || '首领');
     }
 
     function keepPotions(character, now) {
@@ -387,11 +534,7 @@
 
         // This is also the game's own destination format for walking back to a portal.
         if (!actor.dest?.u || Math.hypot(actor.dest.x - portal.x, actor.dest.y - portal.y) > portalRange) {
-            actor.tgt = null;
-            actor.go = 0;
-            actor.qs = null;
-            actor.wfT = null;
-            actor.anc = null;
+            clearCombat(actor);
             actor.dest = { x: portal.x, y: portal.y, u: 1 };
         }
 
@@ -454,7 +597,9 @@
     function tick() {
         if (!enabled) return;
         const autoPotions = settings.potions.some(slot => slot.kind);
-        if (!settings.leveling && !settings.auto && !autoPotions) return report('请选择要启用的功能');
+        if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath && !settings.avoidBoss) {
+            return report('请选择要启用的功能');
+        }
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
             || typeof WN !== 'object' || typeof LVMAX !== 'number' || typeof RBMAX !== 'number'
             || typeof store !== 'object' || typeof Tn !== 'object' || typeof openWorld !== 'function') {
@@ -464,7 +609,7 @@
         if (characterSlot !== null && (state === 'chars' || state === 'create')) {
             return setEnabled(false, '已返回选角，脚本已停止');
         }
-        if (state !== 'play' && state !== 'town') return report('等待进入角色');
+        if (state !== 'play' && state !== 'town' && state !== 'over') return report('等待进入角色');
 
         const character = rp();
         if (!Number.isInteger(character?.lv) || !Number.isInteger(character?.rb)) return report('等待角色等级');
@@ -473,14 +618,33 @@
         }
         characterSlot = store.cur;
 
-        const inField = state === 'play' && G && FLD[G.field] && !G.dg && !G.tw;
-        if (state === 'play' && !inField) return report('等待进入普通野外地图');
-        if (inField && G.dead) return report('角色已倒下，等待回城');
+        const inTown = state === 'town';
+        const inField = !inTown && ordinaryField(G);
+        if (inField && (state === 'over' || G.dead)) return handleFieldDeath(character);
+        if (!inTown && !inField) return report('等待进入普通野外地图');
+        if (inTown && deathReturn) return setEnabled(false, '野外倒下后已回主城，助手已停止');
         if (otherDialog()) return report('等待游戏窗口关闭');
 
         const now = performance.now();
         const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · ';
-        const inTown = state === 'town';
+        const fieldVisible = inField && !paused && !element('#win.on') && !element('#world.on');
+        if (!inField || bossEscape?.actor !== G) stopBossEscape();
+        if (settings.avoidBoss && fieldVisible) {
+            const escape = retreatFromBoss(G, now);
+            if (escape) return report(prefix + escape);
+        }
+
+        if (deathReturn) {
+            if (fieldVisible) {
+                if (G.auto) clickAuto(true);
+                if (!deathReturn.usedCrystal && typeof bgNear === 'function' && typeof bgGo === 'function' && bgNear() >= 0) {
+                    deathReturn.usedCrystal = true;
+                    bgGo(-1);
+                }
+            }
+            return report(prefix + travelTo(capital, now));
+        }
+
         const atCap = character.rb >= RBMAX;
         const full = character.lv >= LVMAX;
 
