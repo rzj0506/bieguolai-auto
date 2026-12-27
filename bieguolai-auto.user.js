@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.6.0
-// @description  越级练级、满级转生、续喝药水、倒下回城、指定狩猎、范围闪避和首领风筝。
+// @version      0.7.0
+// @description  越级练级、满级转生、指定狩猎、野外和副本战斗辅助，以及每日单人副本。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -40,6 +40,9 @@
         avoidBoss: saved.avoidBoss === true,
         avoidAreaDamage: saved.avoidAreaDamage !== false,
         kiteBoss: saved.kiteBoss !== false,
+        dailyDungeon: saved.dailyDungeon === true,
+        dungeonMap: typeof saved.dungeonMap === 'string' ? saved.dungeonMap : 'dv',
+        dungeonDifficulty: Number.isInteger(saved.dungeonDifficulty) ? saved.dungeonDifficulty : 0,
         huntMap: typeof saved.huntMap === 'string' ? saved.huntMap : '',
         huntTargets: Object.assign(Object.create(null), saved.huntTargets),
         collapsed: saved.collapsed === true,
@@ -57,12 +60,21 @@
     let characterSlot = null;
     let travel = null;
     let deathReturn = null;
+    let dungeonEntry = null;
+    let dailyRun = null;
+    let nextDungeonAction = 0;
+    let nextQuotaRequest = 0;
+    let dungeonQuotaDay = '';
+    let dungeonQuotaCap = 3;
+    let dungeonPickerOwned = false;
+    const dungeonDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' });
     let bossEscape = null;
     let damageDodge = null;
     let bossKite = null;
     let fieldMovementHookInstalled = false;
     let hunt = null;
     let combatHooksInstalled = false;
+    const landingRadii = new WeakMap();
     let rebirthWalk = null;
     let nextRebirthAction = 0;
     let nextAutoAction = 0;
@@ -129,6 +141,12 @@
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
             '<label><input type="checkbox" data-setting="avoidAreaDamage">自动躲避范围伤害</label>',
             '<label><input type="checkbox" data-setting="kiteBoss">自动风筝首领和小首领</label>',
+            '<fieldset><legend>每日副本</legend>',
+            '<label><input type="checkbox" data-setting="dailyDungeon">自动打完每日奖励场次</label>',
+            '<label class="hunt-select">副本<select id="daily-dungeon-map" disabled></select></label>',
+            '<label class="hunt-select">难度<select id="daily-dungeon-difficulty" disabled></select></label>',
+            '<small id="daily-dungeon-status" hidden></small>',
+            '</fieldset>',
             '<fieldset><legend>指定狩猎</legend>',
             '<label class="hunt-select">野外地图<select id="hunt-map"><option value="">按等级自动选图</option></select></label>',
             '<div id="hunt-targets" hidden>',
@@ -154,6 +172,9 @@
         const potionRows = [...root.querySelectorAll('.potion')];
         const potionSelects = potionRows.map(row => row.querySelector('select'));
         const mapSelect = root.querySelector('#hunt-map');
+        const dungeonMap = root.querySelector('#daily-dungeon-map');
+        const dungeonDifficulty = root.querySelector('#daily-dungeon-difficulty');
+        const dungeonStatus = root.querySelector('#daily-dungeon-status');
         const targetsPanel = root.querySelector('#hunt-targets');
         const mobSelect = root.querySelector('#hunt-mob');
         const bossControls = ['mini', 'boss'].map(kind => ({
@@ -162,6 +183,7 @@
             name: root.querySelector(`#hunt-${kind}-name`),
         }));
         let fieldOptions = null;
+        let dungeonOptions = null;
         let potionOptions = null;
         let drag = null;
 
@@ -212,6 +234,30 @@
                 potionRows[index].querySelector('input').disabled = !select.value;
             });
         }
+
+        function syncDungeonOptions() {
+            if (typeof DGN !== 'object' || !DGN || typeof DGD === 'undefined' || !Array.isArray(DGD) || dungeonOptions === DGN) return;
+            dungeonOptions = DGN;
+            dungeonMap.replaceChildren(...Object.entries(DGN).map(([key, map]) => new Option(map.n, key)));
+            dungeonDifficulty.replaceChildren(...DGD.map((difficulty, index) => new Option(difficulty.n, String(index))));
+            if (!Object.hasOwn(DGN, settings.dungeonMap)) settings.dungeonMap = Object.keys(DGN)[0];
+            if (!DGD[settings.dungeonDifficulty]) settings.dungeonDifficulty = 0;
+            dungeonMap.value = settings.dungeonMap;
+            dungeonDifficulty.value = String(settings.dungeonDifficulty);
+            dungeonMap.disabled = false;
+            dungeonDifficulty.disabled = false;
+        }
+
+        dungeonMap.addEventListener('change', () => {
+            settings.dungeonMap = dungeonMap.value;
+            saveSettings();
+            safelyTick();
+        });
+        dungeonDifficulty.addEventListener('change', () => {
+            settings.dungeonDifficulty = Number(dungeonDifficulty.value);
+            saveSettings();
+            safelyTick();
+        });
 
         function renderHuntTargets() {
             const map = FLD[mapSelect.value];
@@ -307,6 +353,7 @@
                 if (name === 'avoidBoss' && !box.checked) stopBossEscape();
                 if (name === 'avoidAreaDamage' && !box.checked) stopDamageDodge();
                 if (name === 'kiteBoss' && !box.checked) stopBossKite();
+                if (name === 'dailyDungeon' && !box.checked) clearDailyDungeon();
                 safelyTick();
             });
         }
@@ -333,7 +380,7 @@
         document.body.append(host);
         renderFold();
         updatePotionControls();
-        return { toggle, status, syncPotionOptions, syncHuntOptions };
+        return { toggle, status, dungeonStatus, syncPotionOptions, syncHuntOptions, syncDungeonOptions };
     }
 
     function report(message) {
@@ -353,6 +400,7 @@
             stopDamageDodge();
             stopHunting();
             stopBossKite();
+            clearDailyDungeon();
             report(message);
         }
     }
@@ -362,7 +410,7 @@
         travel = null;
         if (typeof G !== 'undefined' && G && stopped?.actor === G) {
             if (G.dest === stopped.route) G.dest = null;
-            if (stopped.pausedAuto && !deathReturn && settings.auto && !G.dead && !G.auto && !paused) {
+            if (stopped.pausedAuto && ordinaryField(G) && !deathReturn && settings.auto && !G.dead && !G.auto && !paused) {
                 clickAuto(false);
             }
         }
@@ -392,6 +440,131 @@
 
     function ordinaryField(actor) {
         return Boolean(actor && FLD[actor.field] && !actor.dg && !actor.tw && !actor.pv);
+    }
+
+    function dungeonField(actor) {
+        return Boolean(actor?.dg && !actor.dg.wb && !actor.dg.zt && !actor.pv);
+    }
+
+    function activeCombatField(actor) {
+        return ordinaryField(actor) || (dungeonField(actor) && actor.dg.st === 1);
+    }
+
+    function reportDungeon(message) {
+        panel.dungeonStatus.hidden = !message;
+        if (panel.dungeonStatus.textContent !== message) panel.dungeonStatus.textContent = message;
+    }
+
+    function clearDailyDungeon() {
+        if (dungeonEntry || dungeonPickerOwned) nextDungeonAction = performance.now() + 12000;
+        dungeonEntry = null;
+        dailyRun = null;
+        dungeonPickerOwned = false;
+        reportDungeon('');
+    }
+
+    function remainingDailyDungeons(now) {
+        const today = dungeonDate.format(typeof svNow === 'function' ? svNow() : Date.now());
+        if (dungeonQuotaDay !== today) {
+            dungeonQuotaDay = today;
+            dungeonQuotaCap = 3;
+            nextQuotaRequest = 0;
+        }
+        if (typeof NET !== 'object' || !NET?.ok || typeof GA !== 'object' || !GA) return null;
+        if (now >= nextQuotaRequest && typeof ntS === 'function') {
+            nextQuotaRequest = now + 30000;
+            ntS(['ga', 'bal']);
+        }
+        return GA.ld && Number.isInteger(GA.dl) && GA.dl >= 0 && GA.dl <= 3 ? Math.min(GA.dl, dungeonQuotaCap) : null;
+    }
+
+    function runningDailyDungeon(actor) {
+        return settings.dailyDungeon && dailyRun?.actor === actor;
+    }
+
+    function avoidsBosses(actor) {
+        return settings.avoidBoss && !runningDailyDungeon(actor);
+    }
+
+    function registerDungeonRun(actor) {
+        if (!settings.dailyDungeon || actor.dg.n !== 1 || dailyRun?.actor === actor) return;
+        const { k, d, nr } = actor.dg;
+        const entered = dungeonEntry?.map === k && dungeonEntry.difficulty === d;
+        if (entered) {
+            dungeonQuotaCap = Math.min(dungeonQuotaCap, nr ? 0 : dungeonEntry.remaining - 1);
+            dungeonEntry = null;
+            dungeonPickerOwned = false;
+            nextQuotaRequest = 0;
+        }
+        if (entered || (!nr && k === settings.dungeonMap && d === settings.dungeonDifficulty)) dailyRun = { actor, exit: null };
+    }
+
+    function finishDailyDungeon(actor, now) {
+        if (!runningDailyDungeon(actor)) return;
+        const button = element('#modal.on.rm .box:has(.twr) #rv');
+        if (!shown(button) || button.disabled || dailyRun.exit === button) return;
+        dailyRun.exit = button;
+        nextDungeonAction = now + 1200;
+        nextQuotaRequest = 0;
+        button.click();
+    }
+
+    function dailyDungeonStep(character, now, inTown, inField) {
+        if (!settings.dailyDungeon || (!inTown && !inField)) return '';
+        if (dailyRun) dailyRun = null;
+        const remaining = remainingDailyDungeons(now);
+        if (remaining === null) {
+            reportDungeon('等待读取今日奖励次数');
+            return '';
+        }
+        reportDungeon(`今日奖励场次剩余 ${remaining}／3`);
+        const picker = element('#win.on[data-w="dgn"]');
+        if (!picker) dungeonPickerOwned = false;
+        if (dungeonEntry) {
+            if (now < dungeonEntry.expires) return '等待进入每日副本';
+            dungeonEntry = null;
+            nextDungeonAction = now + 5000;
+            nextQuotaRequest = 0;
+            return '等待副本入口响应';
+        }
+        if (remaining === 0) {
+            if (picker && dungeonPickerOwned && typeof closeWin === 'function') closeWin();
+            dungeonPickerOwned = false;
+            return '';
+        }
+
+        const map = settings.dungeonMap;
+        const difficulty = settings.dungeonDifficulty;
+        if (typeof DGN !== 'object' || !DGN?.[map] || typeof dgOk !== 'function' || typeof openWin !== 'function') return '';
+        if (!dgOk(difficulty, character.lv, character.rb)) {
+            reportDungeon('角色尚未达到所选副本难度的进入条件');
+            return '';
+        }
+        if (!inTown) return travelTo(capital, now);
+        if (!townReady()) return '等待主城加载';
+        if (now < nextDungeonAction) return '等待进入每日副本';
+        if (paused || element('#world.on') || (!picker && element('#win.on'))) return '等待游戏窗口关闭';
+        if (!picker) {
+            nextDungeonAction = now + 1000;
+            openWin('dgn');
+            dungeonPickerOwned = Boolean(element('#win.on[data-w="dgn"]'));
+            return '正在打开副本界面';
+        }
+
+        const mapButton = [...picker.querySelectorAll('.dgm [data-k]')].find(button => button.dataset.k === map);
+        const difficultyButton = [...picker.querySelectorAll('.dgd [data-d]')].find(button => Number(button.dataset.d) === difficulty);
+        if (!shown(mapButton) || !shown(difficultyButton)) return '等待副本地图和难度';
+        const choice = [mapButton, difficultyButton].find(button => button.getAttribute('aria-pressed') !== 'true');
+        if (choice) {
+            nextDungeonAction = now + 300;
+            choice.click();
+            return '正在选择每日副本';
+        }
+        const enter = picker.querySelector('#dgs');
+        if (!shown(enter) || enter.disabled) return '等待单人进入按钮';
+        dungeonEntry = { map, difficulty, remaining, expires: now + 16000 };
+        enter.click();
+        return '正在单人进入每日副本';
     }
 
     function handleFieldDeath(character) {
@@ -520,7 +693,8 @@
                 if (damageDodge && damageDodge.actor === G) return;
                 if (bossKite?.route && bossKite.actor === G) return;
                 const hunting = hunt?.actor === G;
-                if (!enabled || (!settings.avoidBoss && !hunting) || state !== 'play' || !ordinaryField(G) || G.dead) {
+                const avoiding = avoidsBosses(G);
+                if (!enabled || (!avoiding && !hunting) || state !== 'play' || !activeCombatField(G) || G.dead) {
                     return updateCombat.apply(this, args);
                 }
                 if (bossEscape?.actor === G) return;
@@ -535,7 +709,7 @@
                     if (isBoss(G.tgt)) clearCombat(G);
                     if (isBoss(G.wfT)) G.wfT = null;
                 }
-                if (!settings.avoidBoss) return updateCombat.apply(this, args);
+                if (!avoiding) return updateCombat.apply(this, args);
                 const options = rp().au;
                 if (!options) return updateCombat.apply(this, args);
 
@@ -625,6 +799,10 @@
             if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius) || radius <= 0) return;
             areas.push({ source, shape, x, y, radius, inner, angle, width });
         }
+        function addWall(source, x, y, angle, length, width, gap, gapWidth, start = 0) {
+            if (![x, y, angle, length, width, gap, gapWidth, start].every(Number.isFinite) || length <= start) return;
+            areas.push({ source, shape: 'w', x, y, angle, radius: length, width, gap, gapWidth, start });
+        }
 
         for (const warning of actor.tele ?? []) {
             if (!warning || warning.t >= warning.life) continue;
@@ -632,20 +810,44 @@
             if (k === 'c' || k === 'd') add(warning, k, x, y, r, r0);
             if (k === 'f' && Number.isFinite(a) && w > 0) add(warning, k, x, y, r, 0, a, w);
             if (k === 'l' && Number.isFinite(a) && w > 0) add(warning, k, x, y, len, 0, a, w + 10);
+            if (k === 'w') addWall(warning, x, y, a, len, w, warning.gp, warning.gh);
+            if (k === 's' && Array.isArray(warning.L)) {
+                const circles = warning.L.filter(circle => Array.isArray(circle) && circle.slice(0, 3).every(Number.isFinite) && circle[2] > 0);
+                if (circles.length) areas.push({ source: warning, shape: 's', x, y, circles });
+            }
         }
         for (const zone of actor.zones ?? []) {
-            if (zone?.foe && !(zone.t >= zone.life)) add(zone, 'c', zone.x, zone.y, zone.r);
+            if (!zone?.foe || zone.t >= zone.life) continue;
+            if (zone.k === 'lwall') {
+                if (!zone.hit) addWall(zone, zone.px, zone.py, zone.a, Math.min(zone.len, zone.u + zone.sp * .35 + 10),
+                    zone.w, zone.gp, zone.gh, Math.max(0, zone.u - 14));
+            } else {
+                add(zone, 'c', zone.x, zone.y, zone.r);
+            }
         }
         for (const boss of actor.mobs ?? []) {
             if (!isBoss(boss) || boss.dead) continue;
             // A landing can still hit after the warning circle has expired.
             if (boss.st === 'leap' && !boss.dash) add(boss, 'c', boss.tx, boss.ty, boss.lr);
-            if (typeof boss.nl?.f === 'function') add(boss.nl, 'c', boss.nl.x, boss.nl.y, 125);
+            if (typeof boss.nl?.f === 'function') {
+                const leap = boss.nl;
+                let radius = landingRadii.get(leap);
+                if (!radius) {
+                    const warnings = damageDodge?.actor === actor ? damageDodge.sources : [];
+                    const warning = [...warnings].find(source => source.k === 'c' && source.x === leap.x && source.y === leap.y);
+                    radius = warning?.r ?? 125;
+                    landingRadii.set(leap, radius);
+                }
+                add(leap, 'c', leap.x, leap.y, radius);
+            }
         }
         return areas;
     }
 
     function areaClearance(area, x, y) {
+        if (area.shape === 's') {
+            return Math.max(...area.circles.map(([cx, cy, radius]) => radius - Math.hypot(x - cx, y - cy)));
+        }
         const dx = x - area.x;
         const dy = y - area.y;
         const distance = Math.hypot(dx, dy);
@@ -655,9 +857,13 @@
             const turn = Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta)));
             return Math.max(distance - area.radius, distance * Math.sin(Math.min(Math.PI / 2, turn - area.width)));
         }
-        if (area.shape === 'l') {
+        if (area.shape === 'l' || area.shape === 'w') {
             const forward = dx * Math.cos(area.angle) + dy * Math.sin(area.angle);
             const sideways = -dx * Math.sin(area.angle) + dy * Math.cos(area.angle);
+            if (area.shape === 'w') {
+                return Math.max(area.start - forward, forward - area.radius, Math.abs(sideways) - area.width,
+                    area.gapWidth - Math.abs(sideways - area.gap));
+            }
             return Math.max(-forward - 30, forward - area.radius, Math.abs(sideways) - area.width);
         }
         return distance - area.radius;
@@ -666,7 +872,16 @@
     function nearestDodgePoint(actor, areas, firstThreat, distances = [40, 70, 105, 145, 200, 275, 375, 500, 660], maxRange = Infinity) {
         const xLimit = typeof FX === 'number' ? FX - 20 : Infinity;
         const yLimit = typeof FY === 'number' ? FY - 20 : Infinity;
-        const heading = Math.atan2(actor.y - firstThreat.y, actor.x - firstThreat.x);
+        let heading = Math.atan2(actor.y - firstThreat.y, actor.x - firstThreat.x);
+        if (firstThreat.shape === 's') {
+            let closest = Infinity;
+            for (const [x, y, radius] of firstThreat.circles) {
+                const gap = Math.hypot(x - actor.x, y - actor.y) - radius;
+                if (gap >= closest) continue;
+                closest = gap;
+                heading = Math.atan2(y - actor.y, x - actor.x);
+            }
+        }
         const starts = areas.map(area => areaClearance(area, actor.x, actor.y));
         let bestClearance = Math.min(...starts);
         let best = null;
@@ -744,7 +959,7 @@
         const previous = bossKite?.actor === actor ? bossKite.boss : actor.tgt;
         const boss = hunting ? hunt.target : previous;
         if (!settings.kiteBoss || !actor.auto || travel || deathReturn || bossEscape
-            || (settings.avoidBoss && !hunting) || !isBoss(boss) || !availableTarget(boss)
+            || (avoidsBosses(actor) && !hunting) || !isBoss(boss) || !availableTarget(boss)
             || typeof atkRange !== 'function') {
             stopBossKite();
             return false;
@@ -795,7 +1010,7 @@
         if (fieldMovementHookInstalled || typeof fieldUp !== 'function') return;
         const updateField = fieldUp;
         fieldUp = function (...args) {
-            if (enabled && state === 'play' && !paused && ordinaryField(G) && !G.dead) {
+            if (enabled && state === 'play' && !paused && activeCombatField(G) && !G.dead) {
                 const now = performance.now();
                 if (!settings.avoidAreaDamage) stopDamageDodge();
                 if (!settings.avoidAreaDamage || !dodgeAreaDamage(G, now)) kiteCurrentBoss(G, now);
@@ -976,7 +1191,7 @@
         if (!enabled) return;
         const autoPotions = settings.potions.some(slot => slot.kind);
         if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
-            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap) {
+            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap && !settings.dailyDungeon) {
             return report('请选择要启用的功能');
         }
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
@@ -999,16 +1214,38 @@
 
         const inTown = state === 'town';
         const inField = !inTown && ordinaryField(G);
+        const inDungeon = !inTown && dungeonField(G);
+        const now = performance.now();
+        if (inDungeon && settings.dailyDungeon) {
+            registerDungeonRun(G);
+            if (runningDailyDungeon(G)) {
+                const remaining = remainingDailyDungeons(now);
+                if (remaining !== null) reportDungeon(`今日奖励场次剩余 ${remaining}／3`);
+            }
+        }
         if (inField && (state === 'over' || G.dead)) return handleFieldDeath(character);
-        if (!inTown && !inField) {
+        if (!inTown && !inField && !inDungeon) {
             stopHunting();
+            stopBossEscape();
             stopDamageDodge();
             stopBossKite();
-            return report('等待进入普通野外地图');
+            return report('等待进入野外或普通副本');
         }
-        if (inTown && deathReturn) {
+        if ((inTown && deathReturn) || (inDungeon && (travel || deathReturn))) {
             cancelNavigation();
             deathReturn = null;
+        }
+        if (inDungeon && (G.dg.st !== 1 || G.dead || state === 'over')) {
+            stopHunting();
+            stopBossEscape();
+            stopDamageDodge();
+            stopBossKite();
+            if (G.dg.st > 1) {
+                finishDailyDungeon(G, now);
+                return report('副本已结束');
+            }
+            if (G.dead || state === 'over') return report(G.dg.up < 0 ? '副本复活次数已用完' : '副本中倒下，等待复活');
+            return report('等待副本开始');
         }
         if (otherDialog()) {
             stopHunting();
@@ -1017,17 +1254,16 @@
             return report('等待游戏窗口关闭');
         }
 
-        const now = performance.now();
         const atCap = character.rb >= RBMAX;
         const full = character.lv >= LVMAX;
-        const rebirthDue = settings.leveling && full && !atCap;
+        const rebirthDue = !inDungeon && settings.leveling && full && !atCap;
         const mapKey = settings.huntMap;
-        const selectedMap = Object.hasOwn(FLD, mapKey) ? FLD[mapKey] : null;
+        const selectedMap = !inDungeon && Object.hasOwn(FLD, mapKey) ? FLD[mapKey] : null;
         const fixedMap = selectedMap && WN[mapKey] && fieldIsOpen(selectedMap, character)
             ? { key: mapKey, name: selectedMap.n } : null;
-        const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
+        const prefix = (inDungeon ? '副本 · ' : '') + 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
             + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
-        const fieldVisible = inField && !paused && !element('#win.on') && !element('#world.on');
+        const fieldVisible = (inField || inDungeon) && !paused && !element('#win.on') && !element('#world.on');
         if (fieldVisible && (settings.avoidAreaDamage || settings.kiteBoss)) {
             installCombatHooks();
             installFieldMovementHook();
@@ -1036,12 +1272,12 @@
             stopDamageDodge();
             stopBossKite();
         }
-        const targets = fieldVisible && !deathReturn && !rebirthDue && fixedMap?.key === G.field
+        const targets = inField && fieldVisible && !deathReturn && !rebirthDue && fixedMap?.key === G.field
             ? configuredTargets(mapKey) : null;
         const hunting = Boolean(targets?.mob != null || targets?.mini != null || targets?.boss != null);
         if (!hunting) stopHunting();
-        if (!inField || bossEscape?.actor !== G) stopBossEscape();
-        if (settings.avoidBoss && fieldVisible) {
+        if ((!inField && !inDungeon) || bossEscape?.actor !== G) stopBossEscape();
+        if (fieldVisible && avoidsBosses(G)) {
             const escape = retreatFromBoss(G, now, targets);
             if (escape) {
                 stopHunting();
@@ -1061,13 +1297,20 @@
             return report(prefix + travelTo(capital, now));
         }
 
+        const dailyAction = dailyDungeonStep(character, now, inTown, inField);
+        if (dailyAction) {
+            stopHunting();
+            stopBossKite();
+            return report(prefix + dailyAction);
+        }
+
         if (rebirthDue) {
             stopBossKite();
             if (inTown) travel = null;
             return report(prefix + (inTown ? rebirthInTown(character, now) : travelTo(capital, now)));
         }
 
-        if (fixedMap || (settings.leveling && !full)) {
+        if (!inDungeon && (fixedMap || (settings.leveling && !full))) {
             const destination = fixedMap ?? destinationForLevel(character);
             if (!destination) return report(prefix + '等待对应等级地图');
             if (inTown || G.field !== destination.key) {
@@ -1079,19 +1322,21 @@
         if (travel) cancelNavigation();
         if (inTown) return report(prefix + (atCap && full ? '已达转生上限' : '等待进入野外'));
         if (paused || element('#win.on') || element('#world.on')) return report(prefix + '等待游戏窗口关闭');
-        let action = hunting ? huntInField(G, targets, now) : keepAuto(now);
+        const dailyCombat = inDungeon && runningDailyDungeon(G);
+        let action = hunting ? huntInField(G, targets, now) : keepAuto(now, dailyCombat);
         if (settings.kiteBoss && kiteCurrentBoss(G, now)) action = '正在风筝 · ' + (bossKite.boss.d?.n || '首领');
         if (autoPotions) {
             const potionStatus = keepPotions(character, now) ? '自动喝药中' : '等待特殊药水数据';
-            action = settings.auto || hunting ? action + ' · ' + potionStatus : potionStatus;
+            action = settings.auto || hunting || dailyCombat ? action + ' · ' + potionStatus : potionStatus;
         }
-        report(prefix + (atCap && full && settings.leveling ? '已达转生上限 · ' : '') + action);
+        report(prefix + (!inDungeon && atCap && full && settings.leveling ? '已达转生上限 · ' : '') + action);
     }
 
     function safelyTick() {
         try {
             panel.syncPotionOptions();
             panel.syncHuntOptions();
+            panel.syncDungeonOptions();
             tick();
         } catch (error) {
             setEnabled(false, '游戏界面读取异常，已停止');
