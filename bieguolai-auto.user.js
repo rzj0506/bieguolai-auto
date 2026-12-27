@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.4.0
-// @description  越级练级、满级转生、续喝药水、倒下回城、首领避战和指定地图狩猎。
+// @version      0.5.0
+// @description  越级练级、满级转生、续喝药水、倒下回城、指定狩猎和范围伤害闪避。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -30,6 +30,7 @@
     const bossApproachRange = 420;
     const bossPursuitRange = 660;
     const bossSafeRange = 760;
+    const dodgeMargin = 22;
     const saved = loadSettings();
     const savedPosition = saved.position;
     const settings = {
@@ -37,6 +38,7 @@
         auto: saved.auto !== false,
         returnOnDeath: saved.returnOnDeath !== false,
         avoidBoss: saved.avoidBoss === true,
+        avoidAreaDamage: saved.avoidAreaDamage !== false,
         huntMap: typeof saved.huntMap === 'string' ? saved.huntMap : '',
         huntTargets: Object.assign(Object.create(null), saved.huntTargets),
         collapsed: saved.collapsed === true,
@@ -55,6 +57,8 @@
     let travel = null;
     let deathReturn = null;
     let bossEscape = null;
+    let damageDodge = null;
+    let dodgeHookInstalled = false;
     let hunt = null;
     let combatHooksInstalled = false;
     let rebirthWalk = null;
@@ -121,6 +125,7 @@
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
             '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
+            '<label><input type="checkbox" data-setting="avoidAreaDamage">自动躲避范围伤害</label>',
             '<fieldset><legend>指定狩猎</legend>',
             '<label class="hunt-select">野外地图<select id="hunt-map"><option value="">按等级自动选图</option></select></label>',
             '<div id="hunt-targets" hidden>',
@@ -295,6 +300,7 @@
                     deathReturn = null;
                 }
                 if (name === 'avoidBoss' && !box.checked) stopBossEscape();
+                if (name === 'avoidAreaDamage' && !box.checked) stopDamageDodge();
                 safelyTick();
             });
         }
@@ -338,6 +344,7 @@
             cancelNavigation();
             deathReturn = null;
             stopBossEscape();
+            stopDamageDodge();
             stopHunting();
             report(message);
         }
@@ -382,6 +389,7 @@
 
     function handleFieldDeath(character) {
         stopHunting();
+        stopDamageDodge();
         if (!settings.returnOnDeath) return report('角色已倒下，等待手动回城');
         cancelNavigation();
         stopBossEscape();
@@ -500,6 +508,7 @@
 
         function withTargetRules(updateCombat, walking) {
             return function (...args) {
+                if (damageDodge && damageDodge.actor === G) return;
                 const hunting = hunt?.actor === G;
                 if (!enabled || (!settings.avoidBoss && !hunting) || state !== 'play' || !ordinaryField(G) || G.dead) {
                     return updateCombat.apply(this, args);
@@ -598,6 +607,128 @@
             bossEscape.nextRoute = now + 1200;
         }
         return (bossEscape.route ? '正在撤离 · ' : '正在寻找避战路线 · ') + (threat.d?.n || '首领');
+    }
+
+    function fieldDamageAreas(actor) {
+        const areas = [];
+        function add(source, shape, x, y, radius, inner = 0, angle = 0, width = 0) {
+            if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius) || radius <= 0) return;
+            areas.push({ source, shape, x, y, radius, inner, angle, width });
+        }
+
+        for (const warning of actor.tele ?? []) {
+            if (!warning || warning.t >= warning.life) continue;
+            const { k, x, y, r, r0, a, w, len } = warning;
+            if (k === 'c' || k === 'd') add(warning, k, x, y, r, r0);
+            if (k === 'f' && Number.isFinite(a) && w > 0) add(warning, k, x, y, r, 0, a, w);
+            if (k === 'l' && Number.isFinite(a) && w > 0) add(warning, k, x, y, len, 0, a, w + 10);
+        }
+        for (const zone of actor.zones ?? []) {
+            if (zone?.foe && !(zone.t >= zone.life)) add(zone, 'c', zone.x, zone.y, zone.r);
+        }
+        for (const boss of actor.mobs ?? []) {
+            if (!isBoss(boss) || boss.dead) continue;
+            // A landing can still hit after the warning circle has expired.
+            if (boss.st === 'leap' && !boss.dash) add(boss, 'c', boss.tx, boss.ty, boss.lr);
+            if (typeof boss.nl?.f === 'function') add(boss.nl, 'c', boss.nl.x, boss.nl.y, 125);
+        }
+        return areas;
+    }
+
+    function areaClearance(area, x, y) {
+        const dx = x - area.x;
+        const dy = y - area.y;
+        const distance = Math.hypot(dx, dy);
+        if (area.shape === 'd') return Math.max(area.inner - distance, distance - area.radius);
+        if (area.shape === 'f') {
+            const delta = Math.atan2(dy, dx) - area.angle;
+            const turn = Math.abs(Math.atan2(Math.sin(delta), Math.cos(delta)));
+            return Math.max(distance - area.radius, distance * Math.sin(Math.min(Math.PI / 2, turn - area.width)));
+        }
+        if (area.shape === 'l') {
+            const forward = dx * Math.cos(area.angle) + dy * Math.sin(area.angle);
+            const sideways = -dx * Math.sin(area.angle) + dy * Math.cos(area.angle);
+            return Math.max(-forward - 30, forward - area.radius, Math.abs(sideways) - area.width);
+        }
+        return distance - area.radius;
+    }
+
+    function nearestDodgePoint(actor, areas, firstThreat) {
+        const xLimit = typeof FX === 'number' ? FX - 20 : Infinity;
+        const yLimit = typeof FY === 'number' ? FY - 20 : Infinity;
+        const heading = Math.atan2(actor.y - firstThreat.y, actor.x - firstThreat.x);
+        const starts = areas.map(area => areaClearance(area, actor.x, actor.y));
+        let bestClearance = Math.min(...starts);
+        let best = null;
+        for (const distance of [40, 70, 105, 145, 200, 275, 375, 500, 660]) {
+            for (let i = 0; i < 16; i++) {
+                const angle = heading + i * Math.PI / 8;
+                const x = Math.max(-xLimit, Math.min(xLimit, actor.x + Math.cos(angle) * distance));
+                const y = Math.max(-yLimit, Math.min(yLimit, actor.y + Math.sin(angle) * distance));
+                const clearance = Math.min(...areas.map(area => areaClearance(area, x, y)));
+                if (clearance <= bestClearance) continue;
+                if (actor.fm && typeof fmSee === 'function' && !fmSee(actor.fm, actor.x, actor.y, x, y, 14)) continue;
+                const crossesHazard = areas.some((area, index) => starts[index] >= 0 && [0.25, 0.5, 0.75].some(fraction => (
+                    areaClearance(area, actor.x + (x - actor.x) * fraction, actor.y + (y - actor.y) * fraction) < 0
+                )));
+                if (crossesHazard) continue;
+                bestClearance = clearance;
+                best = { x, y, s: true };
+            }
+            if (bestClearance >= dodgeMargin) break;
+        }
+        return best;
+    }
+
+    function stopDamageDodge() {
+        if (!damageDodge) return;
+        const { actor, route } = damageDodge;
+        if (actor.dest === route) actor.dest = null;
+        damageDodge = null;
+    }
+
+    function dodgeAreaDamage(actor, now) {
+        if (damageDodge?.actor !== actor) stopDamageDodge();
+        const areas = fieldDamageAreas(actor);
+        const destination = damageDodge ? null : actor.dest ?? (actor.mv > .05 && actor.go ? actor.tgt : null);
+        const step = destination ? Math.min(1, 50 / Math.hypot(destination.x - actor.x, destination.y - actor.y)) : 0;
+        const aheadX = step ? actor.x + (destination.x - actor.x) * step : actor.x;
+        const aheadY = step ? actor.y + (destination.y - actor.y) * step : actor.y;
+        const danger = areas.filter(area => areaClearance(area, actor.x, actor.y) < dodgeMargin);
+        const tracked = areas.filter(area => areaClearance(area, aheadX, aheadY) < dodgeMargin || damageDodge?.sources.has(area.source));
+        if (!danger.length && !tracked.length) {
+            stopDamageDodge();
+            return false;
+        }
+
+        damageDodge ??= { actor, route: null, sources: new Set(), nextPlan: 0, moving: false };
+        damageDodge.sources = new Set([...danger, ...tracked].map(area => area.source));
+        if (danger.length && now >= damageDodge.nextPlan) {
+            damageDodge.route = nearestDodgePoint(actor, areas, danger[0]);
+            damageDodge.moving = Boolean(damageDodge.route);
+            damageDodge.nextPlan = now + 110;
+        }
+        if (!damageDodge.route || (!danger.length && damageDodge.moving)) {
+            damageDodge.route = { x: actor.x, y: actor.y, s: true };
+            damageDodge.moving = false;
+        }
+        clearCombat(actor);
+        actor.dest = damageDodge.route;
+        return true;
+    }
+
+    function installDodgeHook() {
+        if (dodgeHookInstalled || typeof fieldUp !== 'function') return;
+        const updateField = fieldUp;
+        fieldUp = function (...args) {
+            if (enabled && settings.avoidAreaDamage && state === 'play' && !paused && ordinaryField(G) && !G.dead) {
+                dodgeAreaDamage(G, performance.now());
+            } else {
+                stopDamageDodge();
+            }
+            return updateField.apply(this, args);
+        };
+        dodgeHookInstalled = true;
     }
 
     function keepPotions(character, now) {
@@ -767,7 +898,8 @@
     function tick() {
         if (!enabled) return;
         const autoPotions = settings.potions.some(slot => slot.kind);
-        if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath && !settings.avoidBoss && !settings.huntMap) {
+        if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
+            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.huntMap) {
             return report('请选择要启用的功能');
         }
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
@@ -793,6 +925,7 @@
         if (inField && (state === 'over' || G.dead)) return handleFieldDeath(character);
         if (!inTown && !inField) {
             stopHunting();
+            stopDamageDodge();
             return report('等待进入普通野外地图');
         }
         if (inTown && deathReturn) {
@@ -801,6 +934,7 @@
         }
         if (otherDialog()) {
             stopHunting();
+            stopDamageDodge();
             return report('等待游戏窗口关闭');
         }
 
@@ -815,6 +949,13 @@
         const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
             + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
         const fieldVisible = inField && !paused && !element('#win.on') && !element('#world.on');
+        if (settings.avoidAreaDamage && fieldVisible) {
+            installCombatHooks();
+            installDodgeHook();
+            if (dodgeAreaDamage(G, now)) return report(prefix + '正在躲避范围伤害');
+        } else {
+            stopDamageDodge();
+        }
         const targets = fieldVisible && !deathReturn && !rebirthDue && fixedMap?.key === G.field
             ? configuredTargets(mapKey) : null;
         const hunting = Boolean(targets?.mob != null || targets?.mini != null || targets?.boss != null);
