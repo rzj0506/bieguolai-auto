@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.5.0
-// @description  越级练级、满级转生、续喝药水、倒下回城、指定狩猎和范围伤害闪避。
+// @version      0.6.0
+// @description  越级练级、满级转生、续喝药水、倒下回城、指定狩猎、范围闪避和首领风筝。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -39,6 +39,7 @@
         returnOnDeath: saved.returnOnDeath !== false,
         avoidBoss: saved.avoidBoss === true,
         avoidAreaDamage: saved.avoidAreaDamage !== false,
+        kiteBoss: saved.kiteBoss !== false,
         huntMap: typeof saved.huntMap === 'string' ? saved.huntMap : '',
         huntTargets: Object.assign(Object.create(null), saved.huntTargets),
         collapsed: saved.collapsed === true,
@@ -58,7 +59,8 @@
     let deathReturn = null;
     let bossEscape = null;
     let damageDodge = null;
-    let dodgeHookInstalled = false;
+    let bossKite = null;
+    let fieldMovementHookInstalled = false;
     let hunt = null;
     let combatHooksInstalled = false;
     let rebirthWalk = null;
@@ -126,6 +128,7 @@
             '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
             '<label><input type="checkbox" data-setting="avoidAreaDamage">自动躲避范围伤害</label>',
+            '<label><input type="checkbox" data-setting="kiteBoss">自动风筝首领和小首领</label>',
             '<fieldset><legend>指定狩猎</legend>',
             '<label class="hunt-select">野外地图<select id="hunt-map"><option value="">按等级自动选图</option></select></label>',
             '<div id="hunt-targets" hidden>',
@@ -244,6 +247,7 @@
             for (const { kind, checkbox } of bossControls) targets[kind] = checkbox.checked;
             settings.huntTargets[mapSelect.value] = targets;
             stopHunting();
+            stopBossKite();
             saveSettings();
             safelyTick();
         }
@@ -251,6 +255,7 @@
         mapSelect.addEventListener('change', () => {
             settings.huntMap = mapSelect.value;
             stopHunting();
+            stopBossKite();
             if (!deathReturn) cancelNavigation();
             renderHuntTargets();
             restorePosition();
@@ -301,6 +306,7 @@
                 }
                 if (name === 'avoidBoss' && !box.checked) stopBossEscape();
                 if (name === 'avoidAreaDamage' && !box.checked) stopDamageDodge();
+                if (name === 'kiteBoss' && !box.checked) stopBossKite();
                 safelyTick();
             });
         }
@@ -346,6 +352,7 @@
             stopBossEscape();
             stopDamageDodge();
             stopHunting();
+            stopBossKite();
             report(message);
         }
     }
@@ -390,6 +397,7 @@
     function handleFieldDeath(character) {
         stopHunting();
         stopDamageDodge();
+        stopBossKite();
         if (!settings.returnOnDeath) return report('角色已倒下，等待手动回城');
         cancelNavigation();
         stopBossEscape();
@@ -485,12 +493,13 @@
         }
         if (!priority) target = null;
         if (hunt.target !== target) {
+            stopBossKite();
             hunt.target = target;
             hunt.route = null;
             actor.dest = null;
         }
         installCombatHooks();
-        issueHuntOrder(actor);
+        if (!bossKite?.route || bossKite.actor !== actor) issueHuntOrder(actor);
         keepAuto(now, true);
         return target ? '正在狩猎 · ' + (target.d?.n || MON[target.id]?.n || '目标怪物') : '等待狩猎目标刷新';
     }
@@ -509,6 +518,7 @@
         function withTargetRules(updateCombat, walking) {
             return function (...args) {
                 if (damageDodge && damageDodge.actor === G) return;
+                if (bossKite?.route && bossKite.actor === G) return;
                 const hunting = hunt?.actor === G;
                 if (!enabled || (!settings.avoidBoss && !hunting) || state !== 'play' || !ordinaryField(G) || G.dead) {
                     return updateCombat.apply(this, args);
@@ -653,18 +663,22 @@
         return distance - area.radius;
     }
 
-    function nearestDodgePoint(actor, areas, firstThreat) {
+    function nearestDodgePoint(actor, areas, firstThreat, distances = [40, 70, 105, 145, 200, 275, 375, 500, 660], maxRange = Infinity) {
         const xLimit = typeof FX === 'number' ? FX - 20 : Infinity;
         const yLimit = typeof FY === 'number' ? FY - 20 : Infinity;
         const heading = Math.atan2(actor.y - firstThreat.y, actor.x - firstThreat.x);
         const starts = areas.map(area => areaClearance(area, actor.x, actor.y));
         let bestClearance = Math.min(...starts);
         let best = null;
-        for (const distance of [40, 70, 105, 145, 200, 275, 375, 500, 660]) {
+        for (const distance of distances) {
             for (let i = 0; i < 16; i++) {
                 const angle = heading + i * Math.PI / 8;
                 const x = Math.max(-xLimit, Math.min(xLimit, actor.x + Math.cos(angle) * distance));
                 const y = Math.max(-yLimit, Math.min(yLimit, actor.y + Math.sin(angle) * distance));
+                if (maxRange !== Infinity) {
+                    const toward = (x - actor.x) * (firstThreat.x - actor.x) + (y - actor.y) * (firstThreat.y - actor.y);
+                    if (toward > 0 || Math.hypot(x - firstThreat.x, y - firstThreat.y) > maxRange) continue;
+                }
                 const clearance = Math.min(...areas.map(area => areaClearance(area, x, y)));
                 if (clearance <= bestClearance) continue;
                 if (actor.fm && typeof fmSee === 'function' && !fmSee(actor.fm, actor.x, actor.y, x, y, 14)) continue;
@@ -717,18 +731,81 @@
         return true;
     }
 
-    function installDodgeHook() {
-        if (dodgeHookInstalled || typeof fieldUp !== 'function') return;
+    function stopBossKite() {
+        if (!bossKite) return;
+        const { actor, boss, route } = bossKite;
+        if (actor.dest === route) actor.dest = null;
+        if (actor.wfT === boss) actor.wfT = null;
+        bossKite = null;
+    }
+
+    function kiteCurrentBoss(actor, now) {
+        const hunting = hunt?.actor === actor;
+        const previous = bossKite?.actor === actor ? bossKite.boss : actor.tgt;
+        const boss = hunting ? hunt.target : previous;
+        if (!settings.kiteBoss || !actor.auto || travel || deathReturn || bossEscape
+            || (settings.avoidBoss && !hunting) || !isBoss(boss) || !availableTarget(boss)
+            || typeof atkRange !== 'function') {
+            stopBossKite();
+            return false;
+        }
+        if (bossKite?.actor !== actor || bossKite.boss !== boss) stopBossKite();
+
+        const reach = atkRange();
+        const radius = Number.isFinite(boss.r) && boss.r > 0 ? boss.r : 46;
+        const contact = radius + 17;
+        const maxRange = reach + radius * .5 - 12;
+        const desired = Math.min(maxRange, contact + (reach >= 240 ? 135 : 58));
+        const trigger = Math.min(contact + 45, desired - 26);
+        const distance = Math.hypot(actor.x - boss.x, actor.y - boss.y);
+        const moving = Boolean(bossKite?.route);
+        const reachedWaypoint = moving && distance >= trigger + 8
+            && Math.hypot(actor.x - bossKite.route.x, actor.y - bossKite.route.y) <= 15;
+        if (!Number.isFinite(reach) || trigger <= contact || reachedWaypoint || distance >= (moving ? desired - 12 : trigger)) {
+            stopBossKite();
+            if (moving) {
+                actor.tgt = boss;
+                actor.go = 1;
+            }
+            return false;
+        }
+
+        bossKite ??= { actor, boss, route: null, nextPlan: 0 };
+        if (now >= bossKite.nextPlan) {
+            const previousRoute = bossKite.route;
+            const space = { shape: 'c', x: boss.x, y: boss.y, radius: desired - dodgeMargin };
+            const dangers = settings.avoidAreaDamage ? fieldDamageAreas(actor) : [];
+            bossKite.route = nearestDodgePoint(actor, [space, ...dangers], space, [24, 40, 64, 90, 125, 170, 225], maxRange);
+            bossKite.nextPlan = now + 140;
+            if (!bossKite.route && previousRoute) {
+                if (actor.dest === previousRoute) actor.dest = null;
+                actor.tgt = boss;
+                actor.go = 1;
+                actor.wfT = null;
+            }
+        }
+        if (!bossKite.route) return false;
+        clearCombat(actor);
+        actor.wfT = boss;
+        actor.dest = bossKite.route;
+        return true;
+    }
+
+    function installFieldMovementHook() {
+        if (fieldMovementHookInstalled || typeof fieldUp !== 'function') return;
         const updateField = fieldUp;
         fieldUp = function (...args) {
-            if (enabled && settings.avoidAreaDamage && state === 'play' && !paused && ordinaryField(G) && !G.dead) {
-                dodgeAreaDamage(G, performance.now());
+            if (enabled && state === 'play' && !paused && ordinaryField(G) && !G.dead) {
+                const now = performance.now();
+                if (!settings.avoidAreaDamage) stopDamageDodge();
+                if (!settings.avoidAreaDamage || !dodgeAreaDamage(G, now)) kiteCurrentBoss(G, now);
             } else {
                 stopDamageDodge();
+                stopBossKite();
             }
             return updateField.apply(this, args);
         };
-        dodgeHookInstalled = true;
+        fieldMovementHookInstalled = true;
     }
 
     function keepPotions(character, now) {
@@ -899,7 +976,7 @@
         if (!enabled) return;
         const autoPotions = settings.potions.some(slot => slot.kind);
         if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
-            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.huntMap) {
+            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap) {
             return report('请选择要启用的功能');
         }
         if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
@@ -926,6 +1003,7 @@
         if (!inTown && !inField) {
             stopHunting();
             stopDamageDodge();
+            stopBossKite();
             return report('等待进入普通野外地图');
         }
         if (inTown && deathReturn) {
@@ -935,6 +1013,7 @@
         if (otherDialog()) {
             stopHunting();
             stopDamageDodge();
+            stopBossKite();
             return report('等待游戏窗口关闭');
         }
 
@@ -949,12 +1028,13 @@
         const prefix = 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
             + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
         const fieldVisible = inField && !paused && !element('#win.on') && !element('#world.on');
-        if (settings.avoidAreaDamage && fieldVisible) {
+        if (fieldVisible && (settings.avoidAreaDamage || settings.kiteBoss)) {
             installCombatHooks();
-            installDodgeHook();
-            if (dodgeAreaDamage(G, now)) return report(prefix + '正在躲避范围伤害');
+            installFieldMovementHook();
+            if (settings.avoidAreaDamage && dodgeAreaDamage(G, now)) return report(prefix + '正在躲避范围伤害');
         } else {
             stopDamageDodge();
+            stopBossKite();
         }
         const targets = fieldVisible && !deathReturn && !rebirthDue && fixedMap?.key === G.field
             ? configuredTargets(mapKey) : null;
@@ -965,6 +1045,7 @@
             const escape = retreatFromBoss(G, now, targets);
             if (escape) {
                 stopHunting();
+                stopBossKite();
                 return report(prefix + escape);
             }
         }
@@ -981,6 +1062,7 @@
         }
 
         if (rebirthDue) {
+            stopBossKite();
             if (inTown) travel = null;
             return report(prefix + (inTown ? rebirthInTown(character, now) : travelTo(capital, now)));
         }
@@ -988,13 +1070,17 @@
         if (fixedMap || (settings.leveling && !full)) {
             const destination = fixedMap ?? destinationForLevel(character);
             if (!destination) return report(prefix + '等待对应等级地图');
-            if (inTown || G.field !== destination.key) return report(prefix + travelTo(destination, now));
+            if (inTown || G.field !== destination.key) {
+                stopBossKite();
+                return report(prefix + travelTo(destination, now));
+            }
         }
 
         if (travel) cancelNavigation();
         if (inTown) return report(prefix + (atCap && full ? '已达转生上限' : '等待进入野外'));
         if (paused || element('#win.on') || element('#world.on')) return report(prefix + '等待游戏窗口关闭');
         let action = hunting ? huntInField(G, targets, now) : keepAuto(now);
+        if (settings.kiteBoss && kiteCurrentBoss(G, now)) action = '正在风筝 · ' + (bossKite.boss.d?.n || '首领');
         if (autoPotions) {
             const potionStatus = keepPotions(character, now) ? '自动喝药中' : '等待特殊药水数据';
             action = settings.auto || hunting ? action + ' · ' + potionStatus : potionStatus;
