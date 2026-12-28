@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.7.0
-// @description  越级练级、满级转生、指定狩猎、野外和副本战斗辅助，以及每日单人副本。
+// @version      0.8.0
+// @description  越级练级、满级转生、野外楼层狩猎、战斗辅助和每日单人副本。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -35,6 +35,7 @@
     const savedPosition = saved.position;
     const settings = {
         leveling: saved.leveling !== false,
+        includeBasements: saved.includeBasements === true,
         auto: saved.auto !== false,
         returnOnDeath: saved.returnOnDeath !== false,
         avoidBoss: saved.avoidBoss === true,
@@ -136,6 +137,7 @@
             '<button id="fold" type="button" aria-controls="controls"></button>',
             '<button id="toggle" type="button" aria-pressed="false">启动</button></header>',
             '<main id="controls"><label><input type="checkbox" data-setting="leveling">自动选图、满级转生</label>',
+            '<label><input type="checkbox" data-setting="includeBasements">自动选图含地下二层</label>',
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
             '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
@@ -277,13 +279,15 @@
         }
 
         function syncHuntOptions() {
-            if (typeof FLD !== 'object' || !FLD || typeof MON !== 'object' || !MON || fieldOptions === FLD) return;
+            if (typeof FLD !== 'object' || !FLD || typeof WN !== 'object' || !WN
+                || typeof MON !== 'object' || !MON || fieldOptions === FLD) return;
             fieldOptions = FLD;
             mapSelect.replaceChildren(new Option('按等级自动选图', ''));
-            for (const [key, map] of Object.entries(FLD)) {
-                if (Array.isArray(map.mon)) mapSelect.add(new Option(`${map.n} · ${map.lv} 级`, key));
+            for (const key of Object.getOwnPropertyNames(FLD)) {
+                const map = FLD[key];
+                if (worldField(key)) mapSelect.add(new Option(`${map.n} · ${map.lv} 级`, key));
             }
-            mapSelect.value = Object.hasOwn(FLD, settings.huntMap) ? settings.huntMap : '';
+            mapSelect.value = worldField(settings.huntMap) ? settings.huntMap : '';
             renderHuntTargets();
         }
 
@@ -345,7 +349,7 @@
             box.addEventListener('change', () => {
                 settings[name] = box.checked;
                 saveSettings();
-                if (name === 'leveling' && !box.checked && !deathReturn) cancelNavigation();
+                if (!deathReturn && ((name === 'leveling' && !box.checked) || name === 'includeBasements')) cancelNavigation();
                 if (name === 'returnOnDeath' && !box.checked && deathReturn) {
                     cancelNavigation();
                     deathReturn = null;
@@ -439,7 +443,7 @@
     }
 
     function ordinaryField(actor) {
-        return Boolean(actor && FLD[actor.field] && !actor.dg && !actor.tw && !actor.pv);
+        return Boolean(actor && !actor.dg && !actor.tw && !actor.pv && worldField(actor.field));
     }
 
     function dungeonField(actor) {
@@ -692,6 +696,7 @@
             return function (...args) {
                 if (damageDodge && damageDodge.actor === G) return;
                 if (bossKite?.route && bossKite.actor === G) return;
+                if (travel?.stairs && travel.actor === G && travel.route === G.dest) return;
                 const hunting = hunt?.actor === G;
                 const avoiding = avoidsBosses(G);
                 if (!enabled || (!avoiding && !hunting) || state !== 'play' || !activeCombatField(G) || G.dead) {
@@ -1046,18 +1051,37 @@
     }
 
     function fieldIsOpen(map, character) {
-        return typeof fOpen === 'function' ? fOpen(map, character) : character.rb > 0 || character.lv >= map.req;
+        return typeof fOpen === 'function' ? fOpen(map, character) : character.rb > 0 || (!map.b2 && character.lv >= map.req);
     }
 
-    function destinationForLevel(character) {
+    function baseFieldKey(key) {
+        const map = Object.hasOwn(FLD, key) ? FLD[key] : null;
+        return map?.b2 && typeof map.up === 'string' ? map.up : key;
+    }
+
+    function worldField(key) {
+        const map = Object.hasOwn(FLD, key) ? FLD[key] : null;
+        return Array.isArray(map?.mon) && Object.hasOwn(WN, baseFieldKey(key)) ? map : null;
+    }
+
+    function stairDestination(from, to) {
+        if (!from || !to || from === to) return null;
+        const floorAbove = baseFieldKey(from);
+        if (floorAbove !== from) return floorAbove;
+        return from === baseFieldKey(to) ? to : null;
+    }
+
+    function destinationForLevel(character, currentField) {
         const targetLevel = character.lv + monsterLevelLead;
         let destination = null;
-        for (const [key, map] of Object.entries(FLD)) {
-            if (!WN[key] || !map.mon?.length || !Number.isInteger(map.req) || map.req < 0) continue;
+        for (const key of Object.getOwnPropertyNames(FLD)) {
+            const map = worldField(key);
+            if (!map?.mon.length || (map.b2 && !settings.includeBasements) || !Number.isInteger(map.req) || map.req < 0) continue;
             if (!fieldIsOpen(map, character)) continue;
             const highest = Math.max(...map.mon.map(monster => monster[1]));
             if (!Number.isInteger(highest) || highest > targetLevel) continue;
-            if (!destination || highest > destination.highest) {
+            const preferFloor = destination && destination.key !== currentField && (key === currentField || (map.b2 && !FLD[destination.key].b2));
+            if (!destination || highest > destination.highest || (highest === destination.highest && preferFloor)) {
                 destination = { key, name: map.n, highest };
             }
         }
@@ -1079,6 +1103,11 @@
             marker.click();
             return '正在选择' + goal.name;
         }
+        const firstFloor = element('#wp button[data-fl="0"]');
+        if (shown(firstFloor) && firstFloor.getAttribute('aria-selected') === 'false') {
+            firstFloor.click();
+            return '正在选择' + goal.name + '一层';
+        }
         const button = element('#wgo');
         if (!shown(button) || button.disabled) return '等待前往按钮 · ' + goal.name;
         if (now >= travel.nextAction) {
@@ -1088,25 +1117,16 @@
         return '正在前往' + goal.name;
     }
 
-    function portalWalk(goal, now) {
-        const actor = G;
-        const portal = actor.portal;
-        if (!Number.isFinite(portal?.x) || !Number.isFinite(portal?.y)) return '等待传送点';
-        if (Math.hypot(actor.x - portal.x, actor.y - portal.y) < portalRange) {
-            openWorld(goal.key);
-            if (element('#world.on')) travel.nextAction = 0;
-            return '已到达传送点';
-        }
-
+    function walkToTravelPoint(actor, point, now, message) {
         const gameTime = Number.isFinite(actor.t) ? actor.t : now / 1000;
         const position = travel.position;
         if (!position || Math.hypot(actor.x - position.x, actor.y - position.y) >= 20) {
             travel.position = { x: actor.x, y: actor.y, time: gameTime };
         }
         if (travel.route && travel.route === actor.dest && gameTime - travel.position.time < 4) {
-            return '正在走向传送点 · ' + goal.name;
+            return message;
         }
-        if (now < travel.nextAction) return '正在寻找传送路线 · ' + goal.name;
+        if (now < travel.nextAction) return message;
 
         // Native auto combat can replace the walking destination while fighting a boss.
         if (travel.route && ++travel.interruptions >= 2 && actor.auto && clickAuto(true)) {
@@ -1118,41 +1138,81 @@
             fzOpen();
             if (shown(element('#fmw'))) {
                 try {
-                    fzGo(portal.x, portal.y);
+                    fzGo(point.x, point.y);
                 } finally {
                     fzClose();
                 }
             }
         }
 
-        // This is also the game's own destination format for walking back to a portal.
-        if (!actor.dest?.u || Math.hypot(actor.dest.x - portal.x, actor.dest.y - portal.y) > portalRange) {
+        if (!actor.dest?.u || Math.hypot(actor.dest.x - point.x, actor.dest.y - point.y) > portalRange) {
             clearCombat(actor);
-            actor.dest = { x: portal.x, y: portal.y, u: 1 };
+            actor.dest = { x: point.x, y: point.y, u: 1 };
         }
 
         travel.route = actor.dest;
         travel.position = { x: actor.x, y: actor.y, time: gameTime };
         travel.nextAction = now + 1500;
-        return '正在走向传送点 · ' + goal.name;
+        return message;
+    }
+
+    function portalWalk(goal, now) {
+        const actor = G;
+        const portal = actor.portal;
+        if (!Number.isFinite(portal?.x) || !Number.isFinite(portal?.y)) return '等待传送点';
+        if (Math.hypot(actor.x - portal.x, actor.y - portal.y) < portalRange) {
+            openWorld(goal.key);
+            if (element('#world.on')) travel.nextAction = 0;
+            return '已到达传送点';
+        }
+        return walkToTravelPoint(actor, portal, now, '正在走向传送点 · ' + goal.name);
+    }
+
+    function stairWalk(goal, now) {
+        installCombatHooks();
+        const stairs = typeof f2Here === 'function' ? f2Here() : null;
+        if (!stairs || stairs[2] !== goal.key) return '等待楼梯加载 · ' + goal.name;
+        if (typeof f2Lk === 'function' && f2Lk(stairs)) return goal.name + '未开放';
+        const [x, y, , down] = stairs;
+        if (typeof f2Nr !== 'function' || !f2Nr(stairs)) {
+            return walkToTravelPoint(G, { x, y: y + 70 }, now, '正在走向楼梯 · ' + goal.name);
+        }
+
+        const button = element('#f2b');
+        if (!shown(button) || button.disabled || button.classList.contains('lk')) return '等待楼梯按钮 · ' + goal.name;
+        if (now >= (travel.nextStairAction ?? 0)) {
+            travel.nextStairAction = now + 6000;
+            button.click();
+        }
+        return (down ? '正在下楼 · ' : '正在上楼 · ') + goal.name;
     }
 
     function travelTo(goal, now) {
         const actor = state === 'play' ? G : null;
+        const stairKey = stairDestination(actor?.field, goal.key);
+        const stepKey = stairKey || baseFieldKey(goal.key);
+        const step = { key: stepKey, name: FLD[stepKey]?.n ?? goal.name };
         if (!travel || travel.actor !== actor) {
             travel = { actor, goal: goal.key, route: null, nextAction: 0, interruptions: 0, pausedAuto: false };
-        } else if (travel.goal !== goal.key) {
-            travel.goal = goal.key;
-            travel.nextAction = 0;
+        } else if (travel.goal !== goal.key || travel.step !== stepKey || travel.stairs !== Boolean(stairKey)) {
+            if (actor && actor.dest === travel.route) actor.dest = null;
+            Object.assign(travel, { goal: goal.key, route: null, position: null, nextAction: 0, nextStairAction: 0, interruptions: 0 });
         }
+        travel.step = stepKey;
+        travel.stairs = Boolean(stairKey);
 
-        if (element('#world.on')) return selectWorldDestination(goal, now);
+        if (element('#world.on')) {
+            if (!stairKey) return selectWorldDestination(step, now);
+            if (typeof wGo !== 'undefined' && wGo) return '正在地图间移动';
+            if (typeof closeWorld !== 'function') return '等待世界地图关闭';
+            closeWorld();
+        }
         if (paused || element('#win.on') || otherDialog()) return '等待游戏窗口关闭';
-        if (actor) return portalWalk(goal, now);
+        if (actor) return stairKey ? stairWalk(step, now) : portalWalk(step, now);
         if (!townReady()) return '等待主城加载';
         if (Tn.rbT > 0) return '转生完成，等待出发';
         if (now >= travel.nextAction) {
-            openWorld(goal.key);
+            openWorld(step.key);
             travel.nextAction = element('#world.on') ? 0 : now + 1500;
         }
         return '正在打开世界地图';
@@ -1258,9 +1318,11 @@
         const full = character.lv >= LVMAX;
         const rebirthDue = !inDungeon && settings.leveling && full && !atCap;
         const mapKey = settings.huntMap;
-        const selectedMap = !inDungeon && Object.hasOwn(FLD, mapKey) ? FLD[mapKey] : null;
-        const fixedMap = selectedMap && WN[mapKey] && fieldIsOpen(selectedMap, character)
+        const selectedMap = inDungeon ? null : worldField(mapKey);
+        const fixedMap = selectedMap && fieldIsOpen(selectedMap, character)
             ? { key: mapKey, name: selectedMap.n } : null;
+        const shouldChooseMap = !inDungeon && (fixedMap || (settings.leveling && !full));
+        const destination = shouldChooseMap ? fixedMap ?? destinationForLevel(character, inField ? G.field : null) : null;
         const prefix = (inDungeon ? '副本 · ' : '') + 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
             + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
         const fieldVisible = (inField || inDungeon) && !paused && !element('#win.on') && !element('#world.on');
@@ -1276,8 +1338,10 @@
             ? configuredTargets(mapKey) : null;
         const hunting = Boolean(targets?.mob != null || targets?.mini != null || targets?.boss != null);
         if (!hunting) stopHunting();
-        if ((!inField && !inDungeon) || bossEscape?.actor !== G) stopBossEscape();
-        if (fieldVisible && avoidsBosses(G)) {
+        const travelGoal = deathReturn || rebirthDue ? capital.key : destination?.key;
+        const crossingFloor = inField && Boolean(stairDestination(G.field, travelGoal) || (travel?.actor === G && travel.stairs));
+        if (crossingFloor || (!inField && !inDungeon) || bossEscape?.actor !== G) stopBossEscape();
+        if (!crossingFloor && fieldVisible && avoidsBosses(G)) {
             const escape = retreatFromBoss(G, now, targets);
             if (escape) {
                 stopHunting();
@@ -1289,7 +1353,7 @@
         if (deathReturn) {
             if (fieldVisible) {
                 if (G.auto) clickAuto(true);
-                if (!deathReturn.usedCrystal && typeof bgNear === 'function' && typeof bgGo === 'function' && bgNear() >= 0) {
+                if (!FLD[G.field]?.b2 && !deathReturn.usedCrystal && typeof bgNear === 'function' && typeof bgGo === 'function' && bgNear() >= 0) {
                     deathReturn.usedCrystal = true;
                     bgGo(-1);
                 }
@@ -1310,8 +1374,7 @@
             return report(prefix + (inTown ? rebirthInTown(character, now) : travelTo(capital, now)));
         }
 
-        if (!inDungeon && (fixedMap || (settings.leveling && !full))) {
-            const destination = fixedMap ?? destinationForLevel(character);
+        if (shouldChooseMap) {
             if (!destination) return report(prefix + '等待对应等级地图');
             if (inTown || G.field !== destination.key) {
                 stopBossKite();
