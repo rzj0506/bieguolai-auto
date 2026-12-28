@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.8.2
+// @version      0.8.3
 // @description  越级练级、满级转生、野外楼层狩猎、战斗辅助、每日单人副本和断线重进。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
@@ -63,6 +63,7 @@
     let reconnect = settings.reconnect ? loadReconnect() : null;
     let enabled = reconnect !== null;
     let characterSlot = reconnect?.target?.slot ?? null;
+    let enteredCharacter = false;
     let travel = null;
     let deathReturn = null;
     let dungeonEntry = null;
@@ -433,6 +434,7 @@
     function setEnabled(value, message = '已停止') {
         enabled = value;
         characterSlot = null;
+        enteredCharacter = false;
         syncReconnect();
         panel.toggle.setAttribute('aria-pressed', String(value));
         panel.toggle.textContent = value ? '停止' : '启动';
@@ -506,12 +508,26 @@
 
     function retryCharacter(now) {
         const { target, stage } = reconnect;
-        if (typeof ACC === 'undefined' || !ACC.name || ACC.name !== target.account || store.list[target.slot]?.name !== target.name) {
-            return setEnabled(false, '原角色无法确认，脚本已停止');
+        if (typeof ACC === 'undefined' || !ACC.name || typeof store === 'undefined' || !Array.isArray(store?.list)) {
+            return report('等待角色列表加载');
         }
+        const account = ACC.name;
+        if (target && target.account !== account) return setEnabled(false, '账号已切换，脚本已停止');
+
+        const characters = store.list.flatMap((character, slot) => character?.name ? [{ name: character.name, slot }] : []);
+        const selected = target
+            ? characters.find(character => character.name === target.name)
+            : characters.length === 1 ? characters[0] : null;
+        if (!selected) {
+            if (target) return setEnabled(false, '原角色无法确认，请手动选择后重新启动助手');
+            return report(characters.length ? '有多个角色，请先手动进入要记住的角色' : '等待可进入的角色');
+        }
+
         if (stage === 'character' && now < reconnect.retryAt) return reportReconnectWait(now, '下次尝试进入原角色');
-        const button = element(`#slots button[data-g="${target.slot}"]`);
+        const button = element(`#slots button[data-g="${selected.slot}"]`);
         if (!shown(button) || button.disabled) return report('等待「進入主城」按钮可用');
+        reconnect.target = { account, name: selected.name, slot: selected.slot };
+        characterSlot = selected.slot;
         clickToReconnect(button, now, 'character', '正在进入原角色');
     }
 
@@ -1382,6 +1398,10 @@
         if (!enabled) return;
         if (typeof state !== 'string') return report('等待游戏加载');
         if (state === 'title' && reconnect) return retryLogin(Date.now());
+        if (state === 'chars' && reconnect && (!enteredCharacter || reconnect.retryAt)) return retryCharacter(Date.now());
+        if (characterSlot !== null && (state === 'chars' || state === 'create')) {
+            return setEnabled(false, '已返回选角，脚本已停止');
+        }
         const autoPotions = settings.potions.some(slot => slot.kind);
         if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
             && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap
@@ -1394,10 +1414,6 @@
             return report('等待游戏加载');
         }
         if (state === 'load' || state === 'wait') return report('正在加载地图');
-        if (state === 'chars' && reconnect?.target && reconnect.stage) return retryCharacter(Date.now());
-        if (characterSlot !== null && (state === 'chars' || state === 'create')) {
-            return setEnabled(false, '已返回选角，脚本已停止');
-        }
         if (state !== 'play' && state !== 'town' && state !== 'over') return report('等待进入角色');
 
         const character = rp();
@@ -1406,6 +1422,7 @@
             return setEnabled(false, '角色已切换，脚本已停止');
         }
         characterSlot = store.cur;
+        enteredCharacter = true;
         rememberCharacter();
 
         const inTown = state === 'town';
@@ -1544,8 +1561,8 @@
     }
 
     document.addEventListener('click', event => {
-        if (reconnect && event.target.closest?.('#lgo, #lgn button[data-v]')) {
-            setEnabled(false, '手动退出或切换账号，脚本已停止');
+        if (reconnect && event.target.closest?.('#cb, #lgo, #lgn button[data-v]')) {
+            setEnabled(false, '手动返回选角、退出或切换账号，脚本已停止');
         }
     }, true);
     safelyTick();
