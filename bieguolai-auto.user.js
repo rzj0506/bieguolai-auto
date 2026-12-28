@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.8.0
-// @description  越级练级、满级转生、野外楼层狩猎、战斗辅助和每日单人副本。
+// @version      0.8.2
+// @description  越级练级、满级转生、野外楼层狩猎、战斗辅助、每日单人副本和断线重进。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -19,6 +19,8 @@
 
     const panelId = 'bieguolai-leveling-assistant';
     const settingsKey = panelId + ':settings';
+    const reconnectKey = panelId + ':reconnect';
+    const reconnectInterval = 5 * 60 * 1000;
     if (document.getElementById(panelId)) return;
 
     const element = selector => document.querySelector(selector);
@@ -37,6 +39,7 @@
         leveling: saved.leveling !== false,
         includeBasements: saved.includeBasements === true,
         auto: saved.auto !== false,
+        reconnect: saved.reconnect !== false,
         returnOnDeath: saved.returnOnDeath !== false,
         avoidBoss: saved.avoidBoss === true,
         avoidAreaDamage: saved.avoidAreaDamage !== false,
@@ -57,8 +60,9 @@
         }),
     };
     if (settings.potions[0].kind === settings.potions[1].kind) settings.potions[1].kind = '';
-    let enabled = false;
-    let characterSlot = null;
+    let reconnect = settings.reconnect ? loadReconnect() : null;
+    let enabled = reconnect !== null;
+    let characterSlot = reconnect?.target?.slot ?? null;
     let travel = null;
     let deathReturn = null;
     let dungeonEntry = null;
@@ -103,6 +107,39 @@
         }
     }
 
+    function loadReconnect() {
+        try {
+            const saved = JSON.parse(sessionStorage.getItem(reconnectKey));
+            if (!saved || !Number.isFinite(saved.retryAt) || saved.retryAt < 0) return null;
+            const target = saved.target;
+            const validTarget = Number.isInteger(target?.slot) && target.slot >= 0
+                && typeof target.name === 'string' && target.name.length > 0
+                && typeof target.account === 'string' && target.account.length > 0;
+            return {
+                target: validTarget ? target : null,
+                retryAt: saved.retryAt,
+                stage: ['account', 'character'].includes(saved.stage) ? saved.stage : '',
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    function saveReconnect() {
+        try {
+            if (reconnect) sessionStorage.setItem(reconnectKey, JSON.stringify(reconnect));
+            else sessionStorage.removeItem(reconnectKey);
+        } catch {
+            // Retrying still works until the tab is reloaded.
+        }
+    }
+
+    function syncReconnect() {
+        if (enabled && settings.reconnect) reconnect ??= { target: null, retryAt: 0, stage: '' };
+        else reconnect = null;
+        saveReconnect();
+    }
+
     function mountPanel() {
         const host = document.createElement('div');
         host.id = panelId;
@@ -135,10 +172,11 @@
             '</style>',
             '<section aria-label="转生练级助手"><header title="拖动移动悬浮框"><strong>转生练级助手</strong>',
             '<button id="fold" type="button" aria-controls="controls"></button>',
-            '<button id="toggle" type="button" aria-pressed="false">启动</button></header>',
+            `<button id="toggle" type="button" aria-pressed="${enabled}">${enabled ? '停止' : '启动'}</button></header>`,
             '<main id="controls"><label><input type="checkbox" data-setting="leveling">自动选图、满级转生</label>',
             '<label><input type="checkbox" data-setting="includeBasements">自动选图含地下二层</label>',
             '<label><input type="checkbox" data-setting="auto">维持自动战斗</label>',
+            '<label><input type="checkbox" data-setting="reconnect">掉线后每 5 分钟尝试重进</label>',
             '<label><input type="checkbox" data-setting="returnOnDeath">野外倒下自动回城</label>',
             '<label><input type="checkbox" data-setting="avoidBoss">避开首领和小首领</label>',
             '<label><input type="checkbox" data-setting="avoidAreaDamage">自动躲避范围伤害</label>',
@@ -349,6 +387,7 @@
             box.addEventListener('change', () => {
                 settings[name] = box.checked;
                 saveSettings();
+                if (name === 'reconnect') syncReconnect();
                 if (!deathReturn && ((name === 'leveling' && !box.checked) || name === 'includeBasements')) cancelNavigation();
                 if (name === 'returnOnDeath' && !box.checked && deathReturn) {
                     cancelNavigation();
@@ -394,19 +433,86 @@
     function setEnabled(value, message = '已停止') {
         enabled = value;
         characterSlot = null;
+        syncReconnect();
         panel.toggle.setAttribute('aria-pressed', String(value));
         panel.toggle.textContent = value ? '停止' : '启动';
         if (value) safelyTick();
         else {
-            cancelNavigation();
-            deathReturn = null;
-            stopBossEscape();
-            stopDamageDodge();
-            stopHunting();
-            stopBossKite();
-            clearDailyDungeon();
+            clearRun();
             report(message);
         }
+    }
+
+    function clearRun() {
+        cancelNavigation();
+        deathReturn = null;
+        stopBossEscape();
+        stopDamageDodge();
+        stopHunting();
+        stopBossKite();
+        clearDailyDungeon();
+    }
+
+    function rememberCharacter() {
+        if (!reconnect || typeof ACC === 'undefined' || !ACC.name) return;
+        const name = store.list[store.cur]?.name;
+        if (!name) return;
+        const target = reconnect.target;
+        if (target?.account === ACC.name && target.slot === store.cur && target.name === name && !reconnect.retryAt) return;
+        reconnect.target = { account: ACC.name, slot: store.cur, name };
+        reconnect.retryAt = 0;
+        reconnect.stage = '';
+        saveReconnect();
+    }
+
+    function reportReconnectWait(now, action) {
+        const seconds = Math.ceil((reconnect.retryAt - now) / 1000);
+        report(`${action} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`);
+    }
+
+    function clickToReconnect(button, now, stage, message) {
+        reconnect.stage = stage;
+        reconnect.retryAt = now + reconnectInterval;
+        saveReconnect();
+        report(message);
+        button.click();
+    }
+
+    function retryLogin(now) {
+        const form = element('#lgn');
+        const error = element('#lgn #le')?.textContent ?? '';
+        if (/別的地方登入|被管理員請出|被管理員停權|同一個網路最多只能/.test(error)) {
+            return setEnabled(false, '游戏要求手动处理登录，脚本已停止');
+        }
+        if (form?.dataset.v !== 'me') return report('等待手动登录或返回欢迎页');
+        const account = element('#lgn .who')?.textContent.trim();
+        if (!account) return report('等待欢迎页加载');
+        if (reconnect.target && reconnect.target.account !== account) {
+            return setEnabled(false, '账号已切换，脚本已停止');
+        }
+        if (!reconnect.retryAt) {
+            clearRun();
+            reconnect.retryAt = now + reconnectInterval;
+            saveReconnect();
+        }
+        if (now < reconnect.retryAt) return reportReconnectWait(now, '下次尝试进入游戏');
+        const button = element('#lgn #enter');
+        if (!shown(button) || button.disabled || button.getAttribute('aria-disabled') === 'true'
+            || button.textContent.replace(/\s+/g, '') !== '進入遊戲') {
+            return report('等待「進入遊戲」按钮可用');
+        }
+        clickToReconnect(button, now, 'account', '正在尝试进入游戏');
+    }
+
+    function retryCharacter(now) {
+        const { target, stage } = reconnect;
+        if (typeof ACC === 'undefined' || !ACC.name || ACC.name !== target.account || store.list[target.slot]?.name !== target.name) {
+            return setEnabled(false, '原角色无法确认，脚本已停止');
+        }
+        if (stage === 'character' && now < reconnect.retryAt) return reportReconnectWait(now, '下次尝试进入原角色');
+        const button = element(`#slots button[data-g="${target.slot}"]`);
+        if (!shown(button) || button.disabled) return report('等待「進入主城」按钮可用');
+        clickToReconnect(button, now, 'character', '正在进入原角色');
     }
 
     function cancelNavigation() {
@@ -487,7 +593,7 @@
     }
 
     function avoidsBosses(actor) {
-        return settings.avoidBoss && !runningDailyDungeon(actor);
+        return settings.avoidBoss && ordinaryField(actor);
     }
 
     function registerDungeonRun(actor) {
@@ -697,12 +803,37 @@
                 if (damageDodge && damageDodge.actor === G) return;
                 if (bossKite?.route && bossKite.actor === G) return;
                 if (travel?.stairs && travel.actor === G && travel.route === G.dest) return;
-                const hunting = hunt?.actor === G;
-                const avoiding = avoidsBosses(G);
-                if (!enabled || (!avoiding && !hunting) || state !== 'play' || !activeCombatField(G) || G.dead) {
+                const actor = G;
+                if (!enabled || state !== 'play' || !activeCombatField(actor) || actor.dead) {
                     return updateCombat.apply(this, args);
                 }
-                if (bossEscape?.actor === G) return;
+                if (bossEscape?.actor === actor) return;
+
+                const boss = actor.auto && dungeonField(actor) && actor.mobs?.find(monster =>
+                    monster.kind === 1 && availableTarget(monster));
+                if (boss) {
+                    const locked = actor.bp;
+                    const target = locked?.kind === 1 && availableTarget(locked) && actor.mobs.includes(locked) ? locked : boss;
+                    actor.bp = target;
+                    if (actor.wfT !== target) actor.wfT = null;
+                    if (!walking && actor.tgt !== target) {
+                        clearCombat(actor);
+                        if (Math.hypot(actor.x - target.x, actor.y - target.y) <= 780) {
+                            actor.tgt = target;
+                            actor.go = 1;
+                        }
+                    }
+                    // Let native auto combat follow the boss and defer loot pickup during the update.
+                    try {
+                        return updateCombat.apply(this, args);
+                    } finally {
+                        if (actor.bp === target) actor.bp = locked;
+                    }
+                }
+
+                const hunting = hunt?.actor === actor;
+                const avoiding = avoidsBosses(actor);
+                if (!avoiding && !hunting) return updateCombat.apply(this, args);
                 if (hunting) {
                     if (walking) {
                         G.wfT = null;
@@ -1249,17 +1380,21 @@
 
     function tick() {
         if (!enabled) return;
+        if (typeof state !== 'string') return report('等待游戏加载');
+        if (state === 'title' && reconnect) return retryLogin(Date.now());
         const autoPotions = settings.potions.some(slot => slot.kind);
         if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
-            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap && !settings.dailyDungeon) {
+            && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap
+            && !settings.dailyDungeon && !reconnect) {
             return report('请选择要启用的功能');
         }
-        if (typeof state !== 'string' || typeof rp !== 'function' || typeof FLD !== 'object'
+        if (typeof rp !== 'function' || typeof FLD !== 'object'
             || typeof WN !== 'object' || typeof LVMAX !== 'number' || typeof RBMAX !== 'number'
             || typeof store !== 'object' || typeof Tn !== 'object' || typeof openWorld !== 'function') {
             return report('等待游戏加载');
         }
         if (state === 'load' || state === 'wait') return report('正在加载地图');
+        if (state === 'chars' && reconnect?.target && reconnect.stage) return retryCharacter(Date.now());
         if (characterSlot !== null && (state === 'chars' || state === 'create')) {
             return setEnabled(false, '已返回选角，脚本已停止');
         }
@@ -1271,6 +1406,7 @@
             return setEnabled(false, '角色已切换，脚本已停止');
         }
         characterSlot = store.cur;
+        rememberCharacter();
 
         const inTown = state === 'town';
         const inField = !inTown && ordinaryField(G);
@@ -1326,8 +1462,8 @@
         const prefix = (inDungeon ? '副本 · ' : '') + 'Lv ' + character.lv + ' · ' + character.rb + ' 转 · '
             + (selectedMap && !fixedMap ? selectedMap.n + '未开放 · ' : '');
         const fieldVisible = (inField || inDungeon) && !paused && !element('#win.on') && !element('#world.on');
+        if (fieldVisible && (inDungeon || settings.avoidAreaDamage || settings.kiteBoss)) installCombatHooks();
         if (fieldVisible && (settings.avoidAreaDamage || settings.kiteBoss)) {
-            installCombatHooks();
             installFieldMovementHook();
             if (settings.avoidAreaDamage && dodgeAreaDamage(G, now)) return report(prefix + '正在躲避范围伤害');
         } else {
@@ -1340,7 +1476,7 @@
         if (!hunting) stopHunting();
         const travelGoal = deathReturn || rebirthDue ? capital.key : destination?.key;
         const crossingFloor = inField && Boolean(stairDestination(G.field, travelGoal) || (travel?.actor === G && travel.stairs));
-        if (crossingFloor || (!inField && !inDungeon) || bossEscape?.actor !== G) stopBossEscape();
+        if (crossingFloor || !inField || bossEscape?.actor !== G) stopBossEscape();
         if (!crossingFloor && fieldVisible && avoidsBosses(G)) {
             const escape = retreatFromBoss(G, now, targets);
             if (escape) {
@@ -1407,6 +1543,11 @@
         }
     }
 
+    document.addEventListener('click', event => {
+        if (reconnect && event.target.closest?.('#lgo, #lgn button[data-v]')) {
+            setEnabled(false, '手动退出或切换账号，脚本已停止');
+        }
+    }, true);
     safelyTick();
     window.setInterval(safelyTick, 300);
 })();
