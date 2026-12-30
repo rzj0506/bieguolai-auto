@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.9.0
+// @version      0.9.1
 // @description  越级练级、满级转生、野外楼层狩猎、每日副本、竞技场、世界王和断线重进。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
@@ -75,6 +75,7 @@
     let dungeonQuotaDay = '';
     let dungeonQuotaCap = 3;
     let dungeonPickerOwned = false;
+    const dungeonPickerSelector = '#win.on[data-w="dgn"]';
     const dungeonDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' });
     let activityPanel = '';
     let nextActivityAction = 0;
@@ -829,7 +830,7 @@
             return '';
         }
         reportDungeon(`今日奖励场次剩余 ${remaining}／3`);
-        const picker = element('#win.on[data-w="dgn"]');
+        const picker = element(dungeonPickerSelector);
         if (!picker) dungeonPickerOwned = false;
         if (dungeonEntry) {
             if (now < dungeonEntry.expires) return '等待进入每日副本';
@@ -858,7 +859,7 @@
         if (!picker) {
             nextDungeonAction = now + 1000;
             openWin('dgn');
-            dungeonPickerOwned = Boolean(element('#win.on[data-w="dgn"]'));
+            dungeonPickerOwned = Boolean(element(dungeonPickerSelector));
             return '正在打开副本界面';
         }
 
@@ -1730,8 +1731,10 @@
             return report(prefix + travelTo(capital, now));
         }
 
-        const dailyAction = activityEntryStep(character, now, inTown, inField)
-            || dailyDungeonStep(character, now, inTown, inField);
+        const dungeonInProgress = inTown && settings.dailyDungeon && (dungeonEntry || element(dungeonPickerSelector));
+        let dailyAction = dungeonInProgress ? dailyDungeonStep(character, now, inTown, inField) : '';
+        dailyAction ||= activityEntryStep(character, now, inTown, inField);
+        if (!dungeonInProgress) dailyAction ||= dailyDungeonStep(character, now, inTown, inField);
         if (dailyAction) {
             stopHunting();
             stopBossKite();
