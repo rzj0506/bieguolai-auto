@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.8.3
-// @description  越级练级、满级转生、野外楼层狩猎、战斗辅助、每日单人副本和断线重进。
+// @version      0.9.0
+// @description  越级练级、满级转生、野外楼层狩猎、每日副本、竞技场、世界王和断线重进。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
 // @run-at       document-idle
@@ -45,6 +45,8 @@
         avoidAreaDamage: saved.avoidAreaDamage !== false,
         kiteBoss: saved.kiteBoss !== false,
         dailyDungeon: saved.dailyDungeon === true,
+        arena: saved.arena === true,
+        worldBoss: saved.worldBoss === true,
         dungeonMap: typeof saved.dungeonMap === 'string' ? saved.dungeonMap : 'dv',
         dungeonDifficulty: Number.isInteger(saved.dungeonDifficulty) ? saved.dungeonDifficulty : 0,
         huntMap: typeof saved.huntMap === 'string' ? saved.huntMap : '',
@@ -74,6 +76,13 @@
     let dungeonQuotaCap = 3;
     let dungeonPickerOwned = false;
     const dungeonDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Taipei' });
+    let activityPanel = '';
+    let nextActivityAction = 0;
+    let nextWorldBossAction = 0;
+    const activityStatus = {
+        arena: { day: '', pending: null, nextRequest: 0 },
+        wb: { day: '', pending: null, nextRequest: 0 },
+    };
     let bossEscape = null;
     let damageDodge = null;
     let bossKite = null;
@@ -187,6 +196,10 @@
             '<label class="hunt-select">副本<select id="daily-dungeon-map" disabled></select></label>',
             '<label class="hunt-select">难度<select id="daily-dungeon-difficulty" disabled></select></label>',
             '<small id="daily-dungeon-status" hidden></small>',
+            '</fieldset>',
+            '<fieldset><legend>竞技场与世界王</legend>',
+            '<label><input type="checkbox" data-setting="arena">自动竞技场，免费用完后买次数</label>',
+            '<label><input type="checkbox" data-setting="worldBoss">自动完成每日世界王</label>',
             '</fieldset>',
             '<fieldset><legend>指定狩猎</legend>',
             '<label class="hunt-select">野外地图<select id="hunt-map"><option value="">按等级自动选图</option></select></label>',
@@ -398,6 +411,8 @@
                 if (name === 'avoidAreaDamage' && !box.checked) stopDamageDodge();
                 if (name === 'kiteBoss' && !box.checked) stopBossKite();
                 if (name === 'dailyDungeon' && !box.checked) clearDailyDungeon();
+                if (name === 'arena' && !box.checked) closeActivityPanel('arena');
+                if (name === 'worldBoss' && !box.checked) closeActivityPanel('wb');
                 safelyTick();
             });
         }
@@ -453,6 +468,10 @@
         stopHunting();
         stopBossKite();
         clearDailyDungeon();
+        closeActivityPanel();
+        for (const status of Object.values(activityStatus)) status.day = '';
+        nextActivityAction = 0;
+        nextWorldBossAction = 0;
     }
 
     function rememberCharacter() {
@@ -573,7 +592,173 @@
     }
 
     function activeCombatField(actor) {
-        return ordinaryField(actor) || (dungeonField(actor) && actor.dg.st === 1);
+        return ordinaryField(actor) || (dungeonField(actor) && actor.dg.st === 1) || activityFight(actor);
+    }
+
+    function activityFight(actor) {
+        if (settings.arena && actor?.pv?.st === 'fight') return true;
+        return Boolean(settings.worldBoss && actor?.dg?.wb && typeof WB === 'object' && WB?.st === 2);
+    }
+
+    function activityButton(selector) {
+        const button = element(selector);
+        return shown(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null;
+    }
+
+    function closeActivityPanel(name = activityPanel) {
+        if (!name || activityPanel !== name) return;
+        if (element(`#win.on[data-w="${name}"]`) && typeof closeWin === 'function') closeWin();
+        activityPanel = '';
+    }
+
+    function activityDataReady(name, snapshot, operation, now) {
+        const today = dungeonDate.format(typeof svNow === 'function' ? svNow() : Date.now());
+        const status = activityStatus[name];
+        const day = ACC.name + ':' + today;
+        if (status.day !== day) {
+            status.day = day;
+            status.pending = snapshot;
+            status.nextRequest = 0;
+        }
+        if (snapshot && snapshot !== status.pending) return true;
+        if (now >= status.nextRequest && typeof ntS === 'function') {
+            status.nextRequest = now + 15000;
+            ntS([name === 'arena' ? 'pv' : 'wb', operation]);
+        }
+        return false;
+    }
+
+    function nextArenaOpponent() {
+        const list = Array.isArray(PV.L) ? PV.L.filter(opponent => Number.isSafeInteger(Number(opponent?.i))) : [];
+        const rank = PV.st.rk;
+        const canAdvance = list.filter(opponent => rank > 0 && opponent.rk < rank);
+        return (canAdvance.length ? canAdvance : list)
+            .sort((a, b) => (a.cp ?? Infinity) - (b.cp ?? Infinity) || a.rk - b.rk)[0];
+    }
+
+    function activityEntryStep(character, now, inTown, inField) {
+        if ((!settings.arena && !settings.worldBoss) || (!inTown && !inField)
+            || typeof ACC !== 'object' || ACC?.mode !== 'net' || typeof NET !== 'object' || !NET?.ok) return '';
+        if (activityPanel === 'arena' && settings.arena && typeof PV === 'object' && PV?.busy) {
+            if (now >= nextActivityAction + 12000 && typeof ntS === 'function') {
+                nextActivityAction = now + 1200;
+                ntS(['pv', 'st']);
+            }
+            return '等待竞技场响应';
+        }
+        const arena = settings.arena && !ACC.gs && typeof PV === 'object' && PV
+            && activityDataReady('arena', PV.st, 'st', now) ? PV.st : null;
+        const worldBoss = settings.worldBoss && typeof WB === 'object' && WB
+            && typeof wbDyOn === 'function' && typeof wbOkLv === 'function' && wbOkLv(character.lv, character.rb)
+            && activityDataReady('wb', WB.top, 'top', now) && !wbDyOn() && typeof wbO === 'function' && wbO()
+            && (typeof wbLeft !== 'function' || wbLeft() > 185);
+        const canBuy = arena?.bl > 0 && Number.isFinite(arena.cost) && arena.cost > 0 && store.bank.c >= arena.cost;
+        const name = worldBoss ? 'wb' : arena && (arena.fl + arena.bu > 0 || canBuy) ? 'arena' : '';
+        if (activityPanel && activityPanel !== name) closeActivityPanel();
+        if (!name) return '';
+        const label = name === 'wb' ? '世界王' : '竞技场';
+        if (!inTown) return label + ' · ' + travelTo(capital, now);
+        if (!townReady()) return '等待主城加载';
+        if (now < nextActivityAction) return '等待进入' + label;
+
+        const picker = element(`#win.on[data-w="${name}"]`);
+        if (paused || otherDialog() || element('#world.on') || (!picker && element('#win.on'))) return '等待游戏窗口关闭';
+        if (!picker) {
+            nextActivityAction = now + 1200;
+            openWin(name);
+            activityPanel = name;
+            return '正在打开' + label;
+        }
+
+        if (name === 'wb') {
+            const enter = activityButton('#win.on[data-w="wb"] #wbin');
+            if (!enter) return '等待世界王入口';
+            nextActivityAction = now + 6000;
+            activityPanel = '';
+            enter.click();
+            return '正在进入世界王';
+        }
+
+        if (arena.fl === 0 && arena.bu === 0 && canBuy) {
+            const buy = activityButton('#win.on[data-w="arena"] #pvbuy');
+            if (buy) {
+                nextActivityAction = now + 1300;
+                activityPanel = 'arena';
+                buy.click();
+                return `购买 1 次竞技场挑战 · ${arena.cost.toLocaleString()} 金币`;
+            }
+        }
+        const opponent = nextArenaOpponent();
+        const challenge = opponent && activityButton(`#win.on[data-w="arena"] button[data-pvgo="${Number(opponent.i)}"]`);
+        if (challenge && arena.fl + arena.bu > 0) {
+            nextActivityAction = now + 2000;
+            activityPanel = 'arena';
+            challenge.click();
+            return '正在进入竞技场';
+        }
+        const challengeTab = activityButton('#win.on[data-w="arena"] [data-pvt="c"][aria-selected="false"]');
+        if (challengeTab) {
+            nextActivityAction = now + 700;
+            challengeTab.click();
+        }
+        return '等待竞技场挑战按钮';
+    }
+
+    function activityCombatStep(character, now, autoPotions) {
+        const arena = G?.pv;
+        if (arena) {
+            if (!settings.arena) return '竞技场中';
+            activityPanel = '';
+            if (arena.st === 'end') {
+                activityButton('#modal.on .pvres #pvb1')?.click();
+                return '竞技场结算，返回主城';
+            }
+            if (arena.st !== 'fight') return '等待竞技场开始';
+        } else {
+            if (!G?.dg?.wb) return '';
+            if (!settings.worldBoss || typeof WB !== 'object' || !WB) return '世界王场地';
+            activityPanel = '';
+            if (WB.st === 0) {
+                let claimed = typeof wbDyOn === 'function' && wbDyOn();
+                const result = activityButton('#modal.on .wbres #wbx');
+                if (result) {
+                    if (!claimed) {
+                        claimed = shown(element('#modal.on .wbres .wbdy'));
+                        activityStatus.wb.pending = WB.top;
+                        activityStatus.wb.nextRequest = 0;
+                        activityDataReady('wb', WB.top, 'top', now);
+                    }
+                    result.click();
+                    nextWorldBossAction = now + 20000;
+                }
+                if (paused || otherDialog() || element('#win.on') || element('#world.on')) return '等待世界王窗口关闭';
+                if (claimed && typeof goTown === 'function') {
+                    goTown();
+                    return '世界王日奖已领，返回主城';
+                }
+                if (now >= nextWorldBossAction && typeof NET === 'object' && NET?.ok) {
+                    const start = activityButton('#wbgo');
+                    if (start) {
+                        nextWorldBossAction = now + 8000;
+                        start.click();
+                    }
+                }
+                return '准备开始世界王挑战';
+            }
+            nextWorldBossAction = now + 3500;
+            if (WB.st !== 2) return '等待世界王开打';
+        }
+
+        const label = arena ? '竞技场' : '世界王';
+        if (G.dead) return label + (arena ? ' · 等待结算' : ' · 等待原地复活');
+        if (paused || otherDialog() || element('#win.on') || element('#world.on')) return label + ' · 等待游戏窗口关闭';
+        installCombatHooks();
+        if (settings.avoidAreaDamage) {
+            installFieldMovementHook();
+            if (dodgeAreaDamage(G, now)) return label + ' · 正在躲避范围伤害';
+        }
+        if (!arena && autoPotions) keepPotions(character, now);
+        return label + ' · ' + keepAuto(now, true);
     }
 
     function reportDungeon(message) {
@@ -824,6 +1009,31 @@
                     return updateCombat.apply(this, args);
                 }
                 if (bossEscape?.actor === actor) return;
+
+                if (activityFight(actor)) {
+                    const target = actor.mobs?.find(monster => (actor.pv ? monster.pv : isBoss(monster)) && availableTarget(monster));
+                    if (target) {
+                        actor.bossPick = target;
+                        if (!walking && actor.tgt !== target) {
+                            clearCombat(actor);
+                            actor.tgt = target;
+                            actor.go = 1;
+                        }
+                    }
+                    const options = actor.pv && !walking ? rp().au : null;
+                    if (!options || (!options.sf && !options.hx)) return updateCombat.apply(this, args);
+                    // These native field settings can end an arena match before settlement.
+                    const safety = options.sf;
+                    const fatigue = options.hx;
+                    options.sf = 0;
+                    options.hx = 0;
+                    try {
+                        return updateCombat.apply(this, args);
+                    } finally {
+                        options.sf = safety;
+                        options.hx = fatigue;
+                    }
+                }
 
                 const boss = actor.auto && dungeonField(actor) && actor.mobs?.find(monster =>
                     monster.kind === 1 && availableTarget(monster));
@@ -1165,7 +1375,7 @@
             if (enabled && state === 'play' && !paused && activeCombatField(G) && !G.dead) {
                 const now = performance.now();
                 if (!settings.avoidAreaDamage) stopDamageDodge();
-                if (!settings.avoidAreaDamage || !dodgeAreaDamage(G, now)) kiteCurrentBoss(G, now);
+                if ((!settings.avoidAreaDamage || !dodgeAreaDamage(G, now)) && !activityFight(G)) kiteCurrentBoss(G, now);
             } else {
                 stopDamageDodge();
                 stopBossKite();
@@ -1405,7 +1615,7 @@
         const autoPotions = settings.potions.some(slot => slot.kind);
         if (!settings.leveling && !settings.auto && !autoPotions && !settings.returnOnDeath
             && !settings.avoidBoss && !settings.avoidAreaDamage && !settings.kiteBoss && !settings.huntMap
-            && !settings.dailyDungeon && !reconnect) {
+            && !settings.dailyDungeon && !settings.arena && !settings.worldBoss && !reconnect) {
             return report('请选择要启用的功能');
         }
         if (typeof rp !== 'function' || typeof FLD !== 'object'
@@ -1429,6 +1639,12 @@
         const inField = !inTown && ordinaryField(G);
         const inDungeon = !inTown && dungeonField(G);
         const now = performance.now();
+        if (!inTown && (G?.pv || G?.dg?.wb)) {
+            stopHunting();
+            stopBossEscape();
+            stopBossKite();
+            return report(activityCombatStep(character, now, autoPotions));
+        }
         if (inDungeon && settings.dailyDungeon) {
             registerDungeonRun(G);
             if (runningDailyDungeon(G)) {
@@ -1514,7 +1730,8 @@
             return report(prefix + travelTo(capital, now));
         }
 
-        const dailyAction = dailyDungeonStep(character, now, inTown, inField);
+        const dailyAction = activityEntryStep(character, now, inTown, inField)
+            || dailyDungeonStep(character, now, inTown, inField);
         if (dailyAction) {
             stopHunting();
             stopBossKite();
