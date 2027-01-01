@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         別過來！小怪獸們 转生练级助手
 // @namespace    https://github.com/rzj0506/bieguolai-auto
-// @version      0.9.1
+// @version      0.9.2
 // @description  越级练级、满级转生、野外楼层狩猎、每日副本、竞技场、世界王和断线重进。
 // @match        https://bieguolai.com/*
 // @match        https://www.bieguolai.com/*
@@ -557,7 +557,7 @@
         if (typeof G !== 'undefined' && G && stopped?.actor === G) {
             if (G.dest === stopped.route) G.dest = null;
             if (stopped.pausedAuto && ordinaryField(G) && !deathReturn && settings.auto && !G.dead && !G.auto && !paused) {
-                clickAuto(false);
+                setCombatAuto(true);
             }
         }
         if (rebirthWalk && typeof state !== 'undefined' && state === 'town' && Tn.to === rebirthWalk) {
@@ -567,11 +567,16 @@
         rebirthWalk = null;
     }
 
-    function clickAuto(expected) {
-        const button = element('#fauto');
-        if (!shown(button) || button.disabled || button.getAttribute('aria-pressed') !== String(expected)) return false;
-        button.click();
-        return true;
+    function setCombatAuto(active) {
+        if (state !== 'play' || !G?.field || G.dead || Boolean(G.auto) === active) return false;
+        if (typeof setAuto === 'function') {
+            setAuto(active ? 1 : 0);
+        } else {
+            const button = activityButton('#fauto');
+            if (!button || button.getAttribute('aria-pressed') !== String(!active)) return false;
+            button.click();
+        }
+        return Boolean(G?.auto) === active;
     }
 
     function keepAuto(now, hunting = false) {
@@ -579,9 +584,9 @@
         if (G.auto) return '自动战斗中';
         if (now >= nextAutoAction) {
             nextAutoAction = now + 1600;
-            clickAuto(false);
+            setCombatAuto(true);
         }
-        return G.auto ? '自动战斗中' : '等待自动战斗按钮';
+        return G.auto ? '自动战斗中' : '等待游戏自动战斗就绪';
     }
 
     function ordinaryField(actor) {
@@ -1487,7 +1492,7 @@
         if (now < travel.nextAction) return message;
 
         // Native auto combat can replace the walking destination while fighting a boss.
-        if (travel.route && ++travel.interruptions >= 2 && actor.auto && clickAuto(true)) {
+        if (travel.route && ++travel.interruptions >= 2 && actor.auto && setCombatAuto(false)) {
             travel.pausedAuto = true;
         }
 
@@ -1722,7 +1727,7 @@
 
         if (deathReturn) {
             if (fieldVisible) {
-                if (G.auto) clickAuto(true);
+                if (G.auto) setCombatAuto(false);
                 if (!FLD[G.field]?.b2 && !deathReturn.usedCrystal && typeof bgNear === 'function' && typeof bgGo === 'function' && bgNear() >= 0) {
                     deathReturn.usedCrystal = true;
                     bgGo(-1);
